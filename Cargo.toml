@@ -2,10 +2,10 @@
 members = [".", "core", "android/rust"]
 
 [package]
-name = "scrap"
+name = "kartamd"
 version = "0.1.0"
 edition = "2021"
-description = "A minimal, markdown-based notes app with git sync"
+description = "A fast, minimal Markdown notes app with tabs, Mermaid diagrams, and git sync"
 license = "MIT"
 
 [dependencies]
@@ -14,8 +14,9 @@ scrap-core = { path = "core" }
 eframe = { version = "0.36", default-features = false, features = [
     "accesskit", "default_fonts", "glow", "links", "persistence", "wayland", "x11",
 ] }
-# Images in notes: decoding for display, and downscaling when they're added.
-egui_extras = { version = "0.36", default-features = false, features = ["file", "image"] }
+# Images and Mermaid SVG diagrams: decoding for display, and downscaling when added.
+egui_extras = { version = "0.36", default-features = false, features = ["file", "image", "svg_text"] }
+mermaid-rs-renderer = { version = "0.3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # Reading images from the clipboard (egui only pastes text). Already used by eframe.
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
@@ -27,6 +28,10 @@ serde = { version = "1", features = ["derive"] }
 # Updater: reading GitHub's release info and checking downloads against their SHA-256.
 serde_json = "1"
 sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication"] }
+objc2-foundation = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

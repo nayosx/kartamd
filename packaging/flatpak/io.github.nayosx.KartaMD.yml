@@ -1,0 +1,33 @@
+# Flatpak bundle of the release binary. CI copies target/release/kartamd here as `kartamd`
+# before running flatpak-builder.
+app-id: io.github.nayosx.KartaMD
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+command: kartamd
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Vaults are ordinary folders anywhere in your home folder.
+  - --filesystem=home
+  # Sync runs the host's git (with your SSH keys and credential helpers) via flatpak-spawn.
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: kartamd
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 kartamd /app/bin/kartamd
+      - install -Dm644 io.github.nayosx.KartaMD.desktop /app/share/applications/io.github.nayosx.KartaMD.desktop
+      - install -Dm644 io.github.nayosx.KartaMD.metainfo.xml /app/share/metainfo/io.github.nayosx.KartaMD.metainfo.xml
+      - install -Dm644 kartamd.png /app/share/icons/hicolor/512x512/apps/io.github.nayosx.KartaMD.png
+    sources:
+      - type: file
+        path: kartamd
+      - type: file
+        path: ../linux/io.github.nayosx.KartaMD.desktop
+      - type: file
+        path: ../linux/io.github.nayosx.KartaMD.metainfo.xml
+      - type: file
+        path: ../icons/kartamd.png

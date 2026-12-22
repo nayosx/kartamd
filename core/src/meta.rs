@@ -189,14 +189,79 @@ pub fn set_tags(text: &str, tags: &[String]) -> String {
     set(text, "tags", value.as_deref())
 }
 
+/// Other front matter properties (excluding `pinned`, `color`, `tags`, `tag`).
+/// Inline arrays (`[a, b]`) and YAML lists are formatted as comma-separated values.
+pub fn properties(text: &str) -> Vec<(String, String)> {
+    let Some((lines, _)) = block(text) else { return Vec::new() };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+
+    let flush = |out: &mut Vec<(String, String)>, current: &mut Option<(String, Vec<String>)>| {
+        if let Some((k, items)) = current.take() {
+            let joined = items.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+            if !k.is_empty() && !joined.is_empty() {
+                out.push((k, joined));
+            }
+        }
+    };
+
+    for line in lines.lines() {
+        if current.is_some() {
+            let trimmed = line.trim_start();
+            if line.starts_with([' ', '\t']) || trimmed.starts_with("- ") {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let val = unquote(item.trim()).trim().to_string();
+                    if let Some((_, items)) = &mut current {
+                        items.push(val);
+                    }
+                    continue;
+                }
+            }
+            flush(&mut out, &mut current);
+        }
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let key = k.trim();
+        if key.is_empty() || matches!(key, "pinned" | "color" | "tags" | "tag") {
+            continue;
+        }
+        let v = v.trim();
+        if v.is_empty() {
+            current = Some((key.to_string(), Vec::new()));
+            continue;
+        }
+        let formatted = if let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inner
+                .split(',')
+                .map(|part| unquote(part.trim()).trim())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            unquote(v).trim().to_string()
+        };
+        if !formatted.is_empty() {
+            out.push((key.to_string(), formatted));
+        }
+    }
+    flush(&mut out, &mut current);
+    out
+}
+
 /// Whether the note has `tag`, or a tag nested under it (`home` matches `home/kitchen`).
 pub fn has_tag(text: &str, tag: &str) -> bool {
     let tag = tag.trim().trim_start_matches('#');
-    !tag.is_empty()
-        && tags(text).iter().any(|t| {
-            t.eq_ignore_ascii_case(tag)
-                || t.len() > tag.len() && t[..tag.len()].eq_ignore_ascii_case(tag) && t.as_bytes()[tag.len()] == b'/'
-        })
+    if tag.is_empty() {
+        return false;
+    }
+    let want = tag.to_lowercase();
+    let prefix = format!("{want}/");
+    tags(text).iter().any(|t| {
+        let lower = t.to_lowercase();
+        lower == want || lower.starts_with(&prefix)
+    })
 }
 
 /// The tag a search query asks for: `#tag` or `tag:tag`.
@@ -335,5 +400,41 @@ mod tests {
             plain_text(md),
             "Title\nSome bold, code and alias.\nquoted site (https://x.y) and note\n[image: cat]\nred\n- [ ] item\n**kept**\n"
         );
+    }
+
+    #[test]
+    fn has_tag_handles_multibyte_utf8_without_panicking() {
+        let note = "Nota sobre #gestión y #área/sub y #diseño";
+        // "modelo" is 6 bytes; byte 6 in "gestión" falls inside the 2-byte 'ó'.
+        assert!(!has_tag(note, "modelo"));
+        assert!(has_tag(note, "gestión"));
+        assert!(has_tag(note, "GESTIÓN"));
+        assert!(has_tag(note, "área"));
+        assert!(has_tag(note, "ÁREA"));
+        assert!(has_tag(note, "área/sub"));
+    }
+
+    #[test]
+    fn reads_custom_front_matter_properties() {
+        let note = "---\n\
+            tags: [transfer365, discovery, flujo, webfeatures]\n\
+            area: transfer365\n\
+            aliases: [transfer365-discovery, \"T365 Disc\"]\n\
+            pinned: true\n\
+            color: blue\n\
+            owners:\n\
+              - ana\n\
+              - \"luis\"\n\
+            ---\n\
+            # Body\n";
+        assert_eq!(
+            properties(note),
+            vec![
+                ("area".into(), "transfer365".into()),
+                ("aliases".into(), "transfer365-discovery, T365 Disc".into()),
+                ("owners".into(), "ana, luis".into()),
+            ]
+        );
+        assert!(properties("# No front matter\n").is_empty());
     }
 }

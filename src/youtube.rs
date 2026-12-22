@@ -58,7 +58,7 @@ fn cache() -> &'static Mutex<HashMap<String, Thumb>> {
 }
 
 fn cache_dir() -> PathBuf {
-    std::env::temp_dir().join("scrap-thumbnails")
+    std::env::temp_dir().join("kartamd-thumbnails")
 }
 
 /// The thumbnail's image URI once it's downloaded; starts the download the first time.

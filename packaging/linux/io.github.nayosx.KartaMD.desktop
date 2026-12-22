@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KartaMD
+GenericName=Notes
+Comment=Fast, minimal Markdown notes with tabs, Mermaid diagrams, and git sync
+Exec=kartamd %f
+Icon=io.github.nayosx.KartaMD
+Terminal=false
+Categories=Office;Utility;TextEditor;
+Keywords=notes;markdown;mermaid;wiki;obsidian;git;
+StartupWMClass=io.github.nayosx.KartaMD

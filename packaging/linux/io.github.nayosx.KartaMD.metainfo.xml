@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.nayosx.KartaMD</id>
+  <name>KartaMD</name>
+  <summary>Fast, minimal Markdown notes with tabs, Mermaid diagrams, and git sync</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.nayosx">
+    <name>nayosx</name>
+  </developer>
+  <description>
+    <p>
+      A fast, minimal desktop Markdown notes app forked from Scrap. Your notes are plain
+      markdown files in a folder, linked with [[wiki links]], with horizontal &amp; preview tabs,
+      offline Mermaid diagrams, syntax highlighting, instant search, restorable trash, and git sync.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.nayosx.KartaMD.desktop</launchable>
+  <url type="homepage">https://github.com/nayosx/kartamd</url>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>kartamd</binary>
+  </provides>
+</component>

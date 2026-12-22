@@ -164,7 +164,7 @@ impl App {
         let query = st.query.trim().to_string();
         let close = modal.should_close() || picked.is_some();
         let action = picked.map(|k| match items.get(k) {
-            Some(Item::Note { index, .. }) => Action::Open(v.notes[*index].rel.clone()),
+            Some(Item::Note { index, .. }) => Action::OpenPreview(v.notes[*index].rel.clone()),
             Some(Item::Create(name)) => Action::Link(format!("wiki:{name}")),
             None => Action::Link(format!("wiki:{query}")),
         });

@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Scrap</string>
+  <string>KartaMD</string>
   <key>CFBundleDisplayName</key>
-  <string>Scrap</string>
+  <string>KartaMD</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.plaintextlab.Scrap</string>
+  <string>io.github.nayosx.KartaMD</string>
   <key>CFBundleExecutable</key>
-  <string>scrap</string>
+  <string>kartamd</string>
   <key>CFBundleIconFile</key>
-  <string>scrap</string>
+  <string>kartamd</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>

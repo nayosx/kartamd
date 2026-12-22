@@ -1,12 +1,12 @@
 //! Self-update from GitHub Releases.
 //!
-//! Releases are built by CI with `SCRAP_VERSION` set; a build without it (a local
+//! Releases are built by CI with `KARTAMD_VERSION` set; a build without it (a local
 //! `cargo run`) never updates. Downloads use the system `curl` (shipped with Windows 10+,
 //! macOS and Linux) and are checked against the SHA-256 GitHub publishes for each asset.
 //!
-//! How an update is applied depends on how Scrap was installed:
+//! How an update is applied depends on how KartaMD was installed:
 //! - Windows portable `.exe`: the new file replaces the running one (renamed aside first).
-//! - Windows installed copy: the new setup runs silently once Scrap exits, then reopens it.
+//! - Windows installed copy: the new setup runs silently once KartaMD exits, then reopens it.
 //! - macOS `.app`: the bundle is replaced from the `.dmg`.
 //! - Linux AppImage: the AppImage file is replaced.
 //! - Linux `.deb`/`.rpm`: the package is downloaded and opened in the system installer.
@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-const LATEST: &str = "https://api.github.com/repos/plaintextlab/scrap/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/nayosx/kartamd/releases/latest";
 
 /// The version this binary was released as, if it's a release build.
 pub fn current_version() -> Option<&'static str> {
-    option_env!("SCRAP_VERSION").filter(|v| !v.is_empty())
+    option_env!("KARTAMD_VERSION").or(option_env!("SCRAP_VERSION")).filter(|v| !v.is_empty())
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -170,7 +170,7 @@ impl Updater {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Checked(Ok(Some(release))) => {
-                    note = Some(format!("Scrap {} is available", release.version));
+                    note = Some(format!("KartaMD {} is available", release.version));
                     self.state = State::Available(release);
                 }
                 Msg::Checked(Ok(None)) => self.state = State::UpToDate,
@@ -210,21 +210,21 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 fn method() -> Method {
     let Ok(exe) = std::env::current_exe() else { return Method::Manual("Couldn't locate the running app.") };
     if cfg!(windows) {
-        // The installer leaves its uninstaller next to scrap.exe; the portable exe has none.
+        // The installer leaves its uninstaller next to kartamd.exe; the portable exe has none.
         return match exe.parent() {
             Some(dir) if dir.join("unins000.exe").is_file() => Method::Setup,
             _ => Method::ReplaceFile(exe),
         };
     }
     if cfg!(target_os = "macos") {
-        // .../Scrap.app/Contents/MacOS/scrap
+        // .../KartaMD.app/Contents/MacOS/kartamd
         return match exe.ancestors().nth(3) {
             Some(bundle) if bundle.extension().is_some_and(|e| e == "app") => Method::MacBundle(bundle.to_path_buf()),
-            _ => Method::Manual("Scrap isn't running from an app bundle; install the .dmg to get updates."),
+            _ => Method::Manual("KartaMD isn't running from an app bundle; install the .dmg to get updates."),
         };
     }
     if Path::new("/.flatpak-info").exists() {
-        return Method::Manual("Scrap was installed as a Flatpak: update it with your software center or `flatpak update`.");
+        return Method::Manual("KartaMD was installed as a Flatpak: update it with your software center or `flatpak update`.");
     }
     if let Some(appimage) = std::env::var_os("APPIMAGE") {
         return Method::ReplaceFile(PathBuf::from(appimage));
@@ -232,7 +232,7 @@ fn method() -> Method {
     if Path::new("/etc/debian_version").exists() || Path::new("/etc/redhat-release").exists() || exe.starts_with("/usr") {
         return Method::Package;
     }
-    Method::Manual("This copy of Scrap wasn't installed from a release package.")
+    Method::Manual("This copy of KartaMD wasn't installed from a release package.")
 }
 
 fn asset_suffix(method: &Method) -> Option<&'static str> {
@@ -270,8 +270,8 @@ fn install(release: &Release) -> Result<Outcome, String> {
             let dir = scratch_dir()?;
             let setup = dir.join(&asset.name);
             download(asset, &setup)?;
-            // Runs when Scrap exits; setup waits for it to close, installs into the same
-            // place (it remembers per-user or all-users) and starts Scrap again.
+            // Runs when KartaMD exits; setup waits for it to close, installs into the same
+            // place (it remembers per-user or all-users) and starts KartaMD again.
             Ok(Outcome::Restart(Restart {
                 version,
                 program: setup,
@@ -302,7 +302,7 @@ fn install(release: &Release) -> Result<Outcome, String> {
             download(asset, &file)?;
             Command::new("xdg-open").arg(&file).spawn().map_err(|e| format!("couldn't open the installer: {e}"))?;
             Ok(Outcome::Handoff(format!(
-                "Downloaded {} to {}. Finish installing it in the window that opened, then restart Scrap.",
+                "Downloaded {} to {}. Finish installing it in the window that opened, then restart KartaMD.",
                 asset.name,
                 dir.display()
             )))
@@ -395,7 +395,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn scratch_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("scrap-update-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("kartamd-update-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }

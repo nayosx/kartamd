@@ -35,6 +35,21 @@ pub fn date(millis: u64) -> String {
     }
 }
 
+/// "2026-12-22", using the local date when available (UTC fallback).
+pub fn today() -> String {
+    #[cfg(unix)]
+    if let Ok(out) = std::process::Command::new("date").arg("+%Y-%m-%d").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+                return s;
+            }
+        }
+    }
+    let (y, m, d) = civil(now_millis() / 86_400_000);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// "20261014-160633", for file names.
 pub fn stamp(millis: u64) -> String {
     let (y, m, d) = civil(millis / 86_400_000);
@@ -67,5 +82,9 @@ mod tests {
         assert_eq!(stamp(1_760_457_993_000), "20251014-160633");
         assert_eq!(ago(0), "");
         assert_eq!(ago(now_millis() - 5 * 60_000), "5 min ago");
+        let t = today();
+        assert_eq!(t.len(), 10);
+        assert_eq!(&t[4..5], "-");
+        assert_eq!(&t[7..8], "-");
     }
 }

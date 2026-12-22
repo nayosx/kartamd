@@ -14,7 +14,13 @@ pub fn pal(ui: &Ui) -> Palette {
 
 /// A single line of text cut off with "…" to fit `width`.
 pub fn line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
-    let mut job = LayoutJob::single_section(text.to_string(), TextFormat::simple(font, color));
+    line_ex(ui, text, font, color, width, false)
+}
+
+/// A single line of text cut off with "…" to fit `width`, optionally italicised.
+pub fn line_ex(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, italics: bool) -> Arc<Galley> {
+    let format = TextFormat { italics, ..TextFormat::simple(font, color) };
+    let mut job = LayoutJob::single_section(text.to_string(), format);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
     ui.painter().layout_job(job)
 }
@@ -284,19 +290,31 @@ pub fn menu_item(ui: &mut Ui, glyph: &str, label: &str) -> Response {
 
 pub fn menu_item_ex(ui: &mut Ui, glyph: &str, label: &str, shortcut: Option<&str>, danger: bool) -> Response {
     let p = pal(ui);
-    let width = ui.available_width().max(200.0);
+    let fg = if danger { p.danger } else { p.text };
+    let icon_fg = if danger { p.danger } else { p.muted };
+    let label_font = FontId::proportional(13.5);
+    let shortcut_font = FontId::proportional(12.0);
+    let label_w = ui.painter().layout_no_wrap(label.to_string(), label_font.clone(), fg).size().x;
+    let shortcut_w = shortcut
+        .map_or(0.0, |s| ui.painter().layout_no_wrap(s.to_string(), shortcut_font.clone(), p.faint).size().x + 16.0);
+    let content_w = (36.0 + label_w + shortcut_w + 14.0).clamp(200.0, 360.0);
+    let width = if ui.is_sizing_pass() {
+        content_w.max(ui.min_rect().width())
+    } else {
+        ui.available_width().max(content_w)
+    };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
             ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
         }
-        let fg = if danger { p.danger } else { p.text };
-        let icon_fg = if danger { p.danger } else { p.muted };
         let cy = rect.center().y;
         ui.painter().text(Pos2::new(rect.left() + 18.0, cy), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), icon_fg);
-        ui.painter().text(Pos2::new(rect.left() + 36.0, cy), Align2::LEFT_CENTER, label, FontId::proportional(13.5), fg);
+        let max_label_w = (rect.width() - 36.0 - 10.0 - shortcut_w).max(1.0);
+        let g = line(ui, label, label_font, fg, max_label_w);
+        ui.painter().galley(Pos2::new(rect.left() + 36.0, cy - g.size().y / 2.0), g, fg);
         if let Some(s) = shortcut {
-            ui.painter().text(Pos2::new(rect.right() - 10.0, cy), Align2::RIGHT_CENTER, s, FontId::proportional(12.0), p.faint);
+            ui.painter().text(Pos2::new(rect.right() - 10.0, cy), Align2::RIGHT_CENTER, s, shortcut_font, p.faint);
         }
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)

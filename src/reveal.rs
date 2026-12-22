@@ -30,6 +30,36 @@ pub fn open_file(path: &Path) -> io::Result<()> {
     Command::new(program).arg(&path).spawn().map(drop)
 }
 
+/// Opens a terminal window rooted at `path` (or its parent folder if `path` is a file).
+pub fn open_terminal(path: &Path) -> io::Result<()> {
+    let path = native(path);
+    if !path.exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} doesn't exist", path.display())));
+    }
+    let dir = if path.is_file() { path.parent().unwrap_or(&path) } else { &path };
+    #[cfg(target_os = "macos")]
+    {
+        return Command::new("open").args(["-a", "Terminal"]).arg(dir).spawn().map(drop);
+    }
+    #[cfg(windows)]
+    {
+        return Command::new("cmd")
+            .args(["/C", "start", "cmd", "/K", "cd", "/D"])
+            .arg(dir)
+            .spawn()
+            .map(drop);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for term in ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "xterm"] {
+            if Command::new(term).current_dir(dir).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "no terminal emulator found"))
+    }
+}
+
 /// Vault paths join relative paths written with `/`; Explorer only understands `\`.
 fn native(path: &Path) -> PathBuf {
     if cfg!(windows) {
@@ -51,6 +81,15 @@ fn spawn(path: &Path) -> io::Result<()> {
     }
     // Explorer's exit code is meaningless (often 1 on success), so only spawning is checked.
     cmd.spawn().map(drop)
+}
+
+#[cfg(target_os = "macos")]
+pub fn hide_app() {
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::MainThreadMarker;
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).hide(None);
+    }
 }
 
 #[cfg(target_os = "macos")]

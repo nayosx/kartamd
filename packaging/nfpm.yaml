@@ -1,32 +1,32 @@
 # .deb and .rpm packages, built in CI with:  VERSION=x.y.z nfpm pkg -p deb|rpm -f packaging/nfpm.yaml
-name: scrap
+name: kartamd
 arch: amd64
 platform: linux
 version: ${VERSION}
 section: editors
 priority: optional
-maintainer: plaintextlab <plaintextlab@gmail.com>
+maintainer: nayosx
 description: |
-  Plain markdown notes in a folder, synced with git.
-  Folders, wiki links, instant search, a restorable trash and images, in one
-  small native app.
-vendor: plaintextlab
-homepage: https://github.com/plaintextlab/scrap
+  Fast, minimal Markdown notes in a folder, synced with git.
+  Tabs, preview tabs, offline Mermaid diagrams, wiki links, instant search,
+  a restorable trash and images, in one small native app.
+vendor: nayosx
+homepage: https://github.com/nayosx/kartamd
 license: MIT
 
 contents:
-  - src: target/release/scrap
-    dst: /usr/bin/scrap
+  - src: target/release/kartamd
+    dst: /usr/bin/kartamd
     file_info:
       mode: 0755
-  - src: packaging/linux/dev.plaintextlab.Scrap.desktop
-    dst: /usr/share/applications/dev.plaintextlab.Scrap.desktop
-  - src: packaging/linux/dev.plaintextlab.Scrap.metainfo.xml
-    dst: /usr/share/metainfo/dev.plaintextlab.Scrap.metainfo.xml
-  - src: packaging/icons/scrap.png
-    dst: /usr/share/icons/hicolor/512x512/apps/dev.plaintextlab.Scrap.png
+  - src: packaging/linux/io.github.nayosx.KartaMD.desktop
+    dst: /usr/share/applications/io.github.nayosx.KartaMD.desktop
+  - src: packaging/linux/io.github.nayosx.KartaMD.metainfo.xml
+    dst: /usr/share/metainfo/io.github.nayosx.KartaMD.metainfo.xml
+  - src: packaging/icons/kartamd.png
+    dst: /usr/share/icons/hicolor/512x512/apps/io.github.nayosx.KartaMD.png
   - src: LICENSE
-    dst: /usr/share/doc/scrap/LICENSE
+    dst: /usr/share/doc/kartamd/LICENSE
 
 # The window system libraries are loaded at runtime, so they're declared here.
 overrides:

@@ -57,7 +57,7 @@ fn import_rgba(vault: &Path, width: u32, height: u32, pixels: Vec<u8>) -> Result
 
 /// Stores an encoded image in the vault; `label` names it in errors.
 fn import_bytes(vault: &Path, bytes: &[u8], label: &str) -> Result<String, String> {
-    let format = image::guess_format(bytes).map_err(|_| format!("{label} isn't an image Scrap can read"))?;
+    let format = image::guess_format(bytes).map_err(|_| format!("{label} isn't an image KartaMD can read"))?;
     let stamp = time::stamp(time::now_millis());
 
     // GIFs keep their animation; everything else is re-encoded at a sensible size.

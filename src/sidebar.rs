@@ -1,7 +1,7 @@
 //! The left sidebar: vault header, search, the folder tree (with drag and drop to
 //! move things), and links to the trash, settings and sync.
 
-use crate::app::{vault_name, Action, App, Page, Settings, Sort, ThemeChoice};
+use crate::app::{vault_name, Action, App, Page, Settings, SidebarTab, Sort, ThemeChoice};
 use crate::theme::{self, icon};
 use crate::vault::{self, Dir, Vault};
 use crate::widgets::{self, Row};
@@ -57,11 +57,19 @@ impl App {
                     actions.push(Action::CloneVault);
                     ui.close();
                 }
-                if widgets::menu_item(ui, icon::ARROW_SQUARE_OUT, "Show in file manager").clicked() {
+                if self.s.menus.vault_header.copy_path && widgets::menu_item(ui, icon::COPY, "Copy path").clicked() {
+                    actions.push(Action::CopyPath(String::new()));
+                    ui.close();
+                }
+                if self.s.menus.vault_header.reveal && widgets::menu_item(ui, icon::ARROW_SQUARE_OUT, "Show in file manager").clicked() {
                     actions.push(Action::Reveal(String::new()));
                     ui.close();
                 }
-                if widgets::menu_item(ui, icon::ARROWS_CLOCKWISE, "Reload from disk").clicked() {
+                if self.s.menus.vault_header.open_terminal && widgets::menu_item(ui, icon::TERMINAL_WINDOW, "Open in terminal").clicked() {
+                    actions.push(Action::OpenTerminal(String::new()));
+                    ui.close();
+                }
+                if self.s.menus.vault_header.reload && widgets::menu_item(ui, icon::ARROWS_CLOCKWISE, "Reload from disk").clicked() {
                     actions.push(Action::Rescan);
                     ui.close();
                 }
@@ -81,6 +89,9 @@ impl App {
                 };
                 if widgets::icon_button(ui, glyph, tip).clicked() {
                     toggle_theme = true;
+                }
+                if widgets::icon_button(ui, icon::CALENDAR_BLANK, "Today's daily note (Ctrl+Shift+D)").clicked() {
+                    actions.push(Action::DailyNote);
                 }
                 if widgets::icon_button(ui, icon::FOLDER_SIMPLE_PLUS, "New folder (Ctrl+Shift+N)").clicked() {
                     actions.push(Action::NewFolder(folder.clone()));
@@ -111,22 +122,40 @@ impl App {
         }
         ui.add_space(14.0);
 
-        // "Notes" header: sort menu, and a drop target for moving things to the top level.
+        // Header with Files/Tags switcher, sort & collapse buttons, and root drop target.
         let header = ui.horizontal(|ui| {
-            widgets::section_label(ui, "Notes");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let sort = widgets::icon_button(ui, icon::SORT_ASCENDING, "Sort");
-                Popup::menu(&sort).show(|ui| {
-                    ui.set_min_width(200.0);
-                    for (value, label) in [(Sort::Name, "Name"), (Sort::Recent, "Last edited")] {
-                        let glyph = if self.s.sort == value { icon::CHECK } else { "" };
-                        if widgets::menu_item(ui, glyph, label).clicked() {
-                            self.s.sort = value;
-                            ui.close();
+            let mut tab = self.s.sidebar_tab;
+            let tabs = [
+                (SidebarTab::Files, "", "Notes"),
+                (SidebarTab::Tags, icon::HASH, "Tags"),
+            ];
+            if widgets::segmented(ui, &mut tab, &tabs) {
+                self.s.sidebar_tab = tab;
+            }
+            if self.s.sidebar_tab == SidebarTab::Files {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let sort = widgets::icon_button(ui, icon::SORT_ASCENDING, "Sort");
+                    Popup::menu(&sort).show(|ui| {
+                        ui.set_min_width(200.0);
+                        for (value, label) in [(Sort::Name, "Name"), (Sort::Recent, "Last edited")] {
+                            let glyph = if self.s.sort == value { icon::CHECK } else { "" };
+                            if widgets::menu_item(ui, glyph, label).clicked() {
+                                self.s.sort = value;
+                                ui.close();
+                            }
+                        }
+                    });
+                    if !v.tree.dirs.is_empty() {
+                        if crate::app::has_expanded_dir(&v.tree, &self.s.expanded) {
+                            if widgets::icon_button(ui, icon::ARROWS_IN_LINE_VERTICAL, "Collapse all folders").clicked() {
+                                actions.push(Action::CollapseAllFolders);
+                            }
+                        } else if widgets::icon_button(ui, icon::ARROWS_OUT_LINE_VERTICAL, "Expand all folders").clicked() {
+                            actions.push(Action::ExpandAllFolders);
                         }
                     }
                 });
-            });
+            }
         });
         let root_drop = ui.interact(header.response.rect, ui.id().with("root-drop"), Sense::hover());
         drop_target(ui, &root_drop, "", &mut actions);
@@ -135,21 +164,61 @@ impl App {
         let tree_height = (ui.available_height() - FOOTER_HEIGHT).max(80.0);
         ScrollArea::vertical().max_height(tree_height).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            // Pinned notes, from any folder, above the tree.
-            let mut pinned: Vec<usize> = (0..v.notes.len()).filter(|&i| v.notes[i].pinned()).collect();
-            if !pinned.is_empty() {
-                pinned.sort_by_key(|&i| v.notes[i].name.to_lowercase());
-                ui.label(RichText::new("PINNED").size(11.0).color(p.faint));
-                ui.add_space(2.0);
-                for i in pinned {
-                    note_row(ui, v, i, 0.0, current.as_deref(), Some(icon::PUSH_PIN), &mut actions);
+            if self.s.sidebar_tab == SidebarTab::Tags {
+                let all_tags = v.all_tags();
+                if all_tags.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("No tags yet. Add #tags or YAML tags to your notes.").color(p.muted));
                 }
-                ui.add_space(8.0);
-            }
-            tree(ui, v, &v.tree, 0, &self.s, current.as_deref(), &mut actions);
-            if v.notes.is_empty() && v.tree.dirs.is_empty() {
-                ui.add_space(8.0);
-                ui.label(RichText::new("No notes yet. Press Ctrl+N to write one.").color(p.muted));
+                for (tag, count) in all_tags {
+                    let open = self.expanded_tags.contains(&tag);
+                    let count_str = count.to_string();
+                    let mut row = Row::new(icon::HASH, &tag);
+                    row.tint = Some(p.aqua);
+                    row.caret = Some(open);
+                    row.detail = Some(&count_str);
+                    let resp = widgets::row(ui, row);
+                    if resp.clicked() {
+                        if !self.expanded_tags.remove(&tag) {
+                            self.expanded_tags.insert(tag.clone());
+                        }
+                    }
+                    let tag_for_menu = tag.clone();
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(180.0);
+                        if widgets::menu_item(ui, icon::MAGNIFYING_GLASS, &format!("Search #{tag_for_menu}")).clicked() {
+                            actions.push(Action::SearchFor(format!("#{tag_for_menu}")));
+                            ui.close();
+                        }
+                    });
+                    if open {
+                        let mut matched: Vec<usize> = (0..v.notes.len())
+                            .filter(|&i| scrap_core::meta::has_tag(&v.notes[i].content, &tag))
+                            .collect();
+                        matched.sort_by_key(|&i| (!v.notes[i].pinned(), v.notes[i].name.to_lowercase()));
+                        for i in matched {
+                            let glyph = v.notes[i].pinned().then_some(icon::PUSH_PIN);
+                            note_row(ui, v, i, 14.0, current.as_deref(), glyph, &self.s.menus.note_context, &mut actions);
+                        }
+                    }
+                }
+            } else {
+                // Pinned notes, from any folder, above the tree.
+                let mut pinned: Vec<usize> = (0..v.notes.len()).filter(|&i| v.notes[i].pinned()).collect();
+                if !pinned.is_empty() {
+                    pinned.sort_by_key(|&i| v.notes[i].name.to_lowercase());
+                    ui.label(RichText::new("PINNED").size(11.0).color(p.faint));
+                    ui.add_space(2.0);
+                    for i in pinned {
+                        note_row(ui, v, i, 0.0, current.as_deref(), Some(icon::PUSH_PIN), &self.s.menus.note_context, &mut actions);
+                    }
+                    ui.add_space(8.0);
+                }
+                tree(ui, v, &v.tree, 0, &self.s, current.as_deref(), &mut actions);
+                if v.notes.is_empty() && v.tree.dirs.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("No notes yet. Press Ctrl+N to write one.").color(p.muted));
+                }
             }
         });
         drag_preview(ui);
@@ -169,7 +238,7 @@ impl App {
                 crate::update::State::Available(r) if r.installable() => {
                     Some((format!("Update to {}", r.version), Action::InstallUpdate))
                 }
-                crate::update::State::Available(r) => Some((format!("Scrap {} is available", r.version), Action::Page(Page::Settings))),
+                crate::update::State::Available(r) => Some((format!("KartaMD {} is available", r.version), Action::Page(Page::Settings))),
                 crate::update::State::Installing(v) => Some((format!("Installing {v}…"), Action::Page(Page::Settings))),
                 crate::update::State::Ready(_) => Some(("Restart to update".to_string(), Action::RestartForUpdate)),
                 _ => None,
@@ -283,7 +352,7 @@ fn tree(ui: &mut Ui, v: &Vault, dir: &Dir, depth: usize, s: &Settings, current: 
             actions.push(Action::ToggleFolder(d.rel.clone()));
         }
         drop_target(ui, &resp, &d.rel, actions);
-        resp.context_menu(|ui| folder_menu(ui, &d.rel, actions));
+        resp.context_menu(|ui| folder_menu(ui, &d.rel, &s.menus.folder_context, actions));
         if open {
             tree(ui, v, d, depth + 1, s, current, actions);
         }
@@ -296,12 +365,22 @@ fn tree(ui: &mut Ui, v: &Vault, dir: &Dir, depth: usize, s: &Settings, current: 
     notes.sort_by_key(|&i| !v.notes[i].pinned());
     for i in notes {
         let glyph = v.notes[i].pinned().then_some(icon::PUSH_PIN);
-        note_row(ui, v, i, indent, current, glyph, actions);
+        note_row(ui, v, i, indent, current, glyph, &s.menus.note_context, actions);
     }
 }
 
 /// A note in the sidebar: its icon in the note's colour, a pin if it's pinned.
-fn note_row(ui: &mut Ui, v: &Vault, i: usize, indent: f32, current: Option<&str>, glyph: Option<&str>, actions: &mut Vec<Action>) {
+#[allow(clippy::too_many_arguments)]
+fn note_row(
+    ui: &mut Ui,
+    v: &Vault,
+    i: usize,
+    indent: f32,
+    current: Option<&str>,
+    glyph: Option<&str>,
+    menu_cfg: &crate::app::NoteMenuItems,
+    actions: &mut Vec<Action>,
+) {
     let p = theme::palette(ui.ctx());
     let note = &v.notes[i];
     let color = note.color();
@@ -311,12 +390,14 @@ fn note_row(ui: &mut Ui, v: &Vault, i: usize, indent: f32, current: Option<&str>
     row.selected = current == Some(note.rel.as_str());
     let resp = widgets::row(ui, row);
     resp.dnd_set_drag_payload(Dragged(note.rel.clone()));
-    if resp.clicked() {
-        actions.push(Action::Open(note.rel.clone()));
+    if resp.double_clicked() {
+        actions.push(Action::OpenPermanent(note.rel.clone()));
+    } else if resp.clicked() {
+        actions.push(Action::OpenPreview(note.rel.clone()));
     }
     let edited = crate::time::ago(note.modified);
     let resp = if edited.is_empty() { resp } else { resp.on_hover_text(format!("Edited {edited}")) };
-    resp.context_menu(|ui| crate::layout::note_menu(ui, &note.rel, note.pinned(), color.as_deref(), false, actions));
+    resp.context_menu(|ui| crate::layout::note_menu(ui, &note.rel, note.pinned(), color.as_deref(), false, false, menu_cfg, actions));
 }
 
 /// Highlights `resp` while something can be dropped on it, and moves it into `folder`
@@ -349,24 +430,66 @@ fn drag_preview(ui: &Ui) {
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
 }
 
-fn folder_menu(ui: &mut Ui, rel: &str, actions: &mut Vec<Action>) {
+fn folder_menu(ui: &mut Ui, rel: &str, cfg: &crate::app::FolderMenuItems, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
-    let items: [(&str, &str, Action); 5] = [
-        (icon::NOTE_PENCIL, "New note here", Action::NewNote(rel.to_string())),
-        (icon::FOLDER_SIMPLE_PLUS, "New folder here", Action::NewFolder(rel.to_string())),
-        (icon::PENCIL_SIMPLE, "Rename…", Action::Rename(rel.to_string())),
-        (icon::FOLDER_SIMPLE, "Move to…", Action::Move(rel.to_string())),
-        (icon::ARROW_SQUARE_OUT, "Show in file manager", Action::Reveal(rel.to_string())),
-    ];
-    for (glyph, label, action) in items {
+    let mut shown_any = false;
+    let mut draw = |ui: &mut Ui, glyph: &str, label: &str, action: Action| {
         if widgets::menu_item(ui, glyph, label).clicked() {
             actions.push(action);
             ui.close();
         }
+    };
+
+    let has_g1 = cfg.new_note || cfg.new_folder || cfg.rename || cfg.move_to;
+    if has_g1 {
+        if cfg.new_note {
+            draw(ui, icon::NOTE_PENCIL, "New note here", Action::NewNote(rel.to_string()));
+        }
+        if cfg.new_folder {
+            draw(ui, icon::FOLDER_SIMPLE_PLUS, "New folder here", Action::NewFolder(rel.to_string()));
+        }
+        if cfg.rename {
+            draw(ui, icon::PENCIL_SIMPLE, "Rename…", Action::Rename(rel.to_string()));
+        }
+        if cfg.move_to {
+            draw(ui, icon::FOLDER_SIMPLE, "Move to…", Action::Move(rel.to_string()));
+        }
+        shown_any = true;
     }
-    ui.separator();
-    if widgets::menu_item_ex(ui, icon::TRASH, "Move to trash", None, true).clicked() {
-        actions.push(Action::Delete(rel.to_string()));
+
+    let has_g2 = cfg.copy_path || cfg.copy_relative_path || cfg.reveal || cfg.open_terminal;
+    if has_g2 {
+        if shown_any {
+            ui.separator();
+        }
+        if cfg.copy_path {
+            draw(ui, icon::COPY, "Copy path", Action::CopyPath(rel.to_string()));
+        }
+        if cfg.copy_relative_path {
+            draw(ui, icon::COPY_SIMPLE, "Copy relative path", Action::CopyRelativePath(rel.to_string()));
+        }
+        if cfg.reveal {
+            draw(ui, icon::ARROW_SQUARE_OUT, "Show in file manager", Action::Reveal(rel.to_string()));
+        }
+        if cfg.open_terminal {
+            draw(ui, icon::TERMINAL_WINDOW, "Open in terminal", Action::OpenTerminal(rel.to_string()));
+        }
+        shown_any = true;
+    }
+
+    if cfg.trash {
+        if shown_any {
+            ui.separator();
+        }
+        if widgets::menu_item_ex(ui, icon::TRASH, "Move to trash", None, true).clicked() {
+            actions.push(Action::Delete(rel.to_string()));
+            ui.close();
+        }
+        shown_any = true;
+    }
+
+    if !shown_any && widgets::menu_item(ui, icon::GEAR_SIX, "Customize menu…").clicked() {
+        actions.push(Action::OpenMenuSettings);
         ui.close();
     }
 }
