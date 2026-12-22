@@ -8,7 +8,7 @@
 
 use crate::theme::Palette;
 use eframe::egui::{self, Color32};
-use mermaid_rs_renderer::{LayoutConfig, RenderOptions, Theme};
+use mermaid_rs_renderer::{LayoutConfig, Theme};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -438,9 +438,17 @@ pub fn render_svg(source: &str, p: &Palette, dark: bool) -> Result<String, Strin
     if trimmed.len() > MAX_SOURCE_BYTES {
         return Err(format!("Mermaid diagram exceeds {} KiB limit.", MAX_SOURCE_BYTES / 1024));
     }
-    let options = RenderOptions { theme: theme_for(p, dark), layout: LayoutConfig::default() };
+    let theme = theme_for(p, dark);
+    let layout_cfg = LayoutConfig::default();
+    // Use parse_mermaid directly instead of render_with_options (parse_mermaid_strict):
+    // mermaid-rs-renderer 0.3's preflight validator rejects valid Mermaid sequence diagrams
+    // that mix declared and auto-created participants, extra participant kinds, or ->>+/-->>-
+    // activation shorthand.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        mermaid_rs_renderer::render_with_options(trimmed, options)
+        mermaid_rs_renderer::parse_mermaid(trimmed).map(|parsed| {
+            let layout = mermaid_rs_renderer::compute_layout(&parsed.graph, &theme, &layout_cfg);
+            mermaid_rs_renderer::render_svg(&layout, &theme, &layout_cfg)
+        })
     }));
     match result {
         Ok(Ok(svg)) => {
@@ -568,11 +576,42 @@ mod tests {
     }
 
     #[test]
+    fn renders_sequence_with_mixed_declared_and_implicit_participants() {
+        let p = ThemeName::Gruvbox.palette(true);
+        let mixed = "\
+sequenceDiagram
+    actor User
+    participant App as Main App
+    database DB
+    User->>App: Submit
+    App->>+DialogLoadingComponent: Open
+    App->>DB: Save
+    DB-->>App: OK
+    DialogLoadingComponent-->>-App: Close
+";
+        let svg_mixed = render_svg(mixed, &p, true).expect("mixed sequence svg");
+        assert!(svg_mixed.contains("<svg"));
+        assert!(svg_mixed.contains("DialogLoadingComponent"));
+
+        let created = "\
+sequenceDiagram
+    participant App
+    alt a -> b
+        create participant DialogLoadingComponent
+        App->>DialogLoadingComponent: Show
+    end
+";
+        let svg_created = render_svg(created, &p, true).expect("created participant sequence svg");
+        assert!(svg_created.contains("<svg"));
+        assert!(svg_created.contains("DialogLoadingComponent"));
+    }
+
+    #[test]
     fn handles_empty_or_invalid_gracefully() {
         let p = ThemeName::Gruvbox.palette(true);
         assert!(render_svg("", &p, true).is_err());
         assert!(render_svg("   \n  ", &p, true).is_err());
-        let _ = render_svg("@@@ not valid mermaid @@@", &p, true);
+        assert!(render_svg("@@@ not valid mermaid @@@", &p, true).is_err());
     }
 
     #[test]
