@@ -2092,9 +2092,18 @@ mod tests {
 
     #[test]
     fn formats_absolute_paths() {
-        let root = Path::new("/tmp/vault");
-        assert_eq!(format_path(root, "sub/note.md", false), "/tmp/vault/sub/note.md");
-        assert_eq!(format_path(root, "", false), "/tmp/vault");
+        #[cfg(windows)]
+        {
+            let root = Path::new(r"C:\tmp\vault");
+            assert_eq!(format_path(root, "sub/note.md", false), r"C:\tmp\vault\sub\note.md");
+            assert_eq!(format_path(root, "", false), r"C:\tmp\vault");
+        }
+        #[cfg(not(windows))]
+        {
+            let root = Path::new("/tmp/vault");
+            assert_eq!(format_path(root, "sub/note.md", false), "/tmp/vault/sub/note.md");
+            assert_eq!(format_path(root, "", false), "/tmp/vault");
+        }
     }
 
     #[test]

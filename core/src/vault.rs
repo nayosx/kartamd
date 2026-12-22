@@ -153,6 +153,7 @@ fn replace_atomic(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn replace_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
@@ -1284,10 +1285,14 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-            atomic_write(&path, b"updated").unwrap();
+        }
+        atomic_write(&path, b"updated").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o640, "existing Unix mode should be preserved");
-            assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
         }
 
         let mut perms = fs::metadata(&path).unwrap().permissions();
