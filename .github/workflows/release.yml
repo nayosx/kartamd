@@ -1,19 +1,24 @@
 name: release
 
-# Every push is tested and packaged; pushes to main are also published as a GitHub
-# Release with exactly these downloads:
+# Every push to main is tested, packaged and published as a GitHub Release with:
 #   Linux:   .flatpak, .AppImage, .deb, .rpm (x86_64)
 #   Windows: setup .exe (installer) and portable .exe (x64)
 #   macOS:   .dmg (universal: Apple Silicon and Intel)
-#   Android: .apk (arm64)
+#   Android: .apk (arm64, opt-in via workflow_dispatch input `build_android`)
 # Version: <major>.<minor> from Cargo.toml + the workflow run number (e.g. v0.1.42).
 # Bump major/minor in Cargo.toml when you want a new series.
 
 on:
   push:
+    branches: [main]
     paths-ignore: ["**.md", "LICENSE"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_android:
+        description: 'Also build Android APK'
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -185,6 +190,7 @@ jobs:
           path: dist/*
 
   android:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_android == true
     needs: version
     runs-on: ubuntu-latest
     steps:
