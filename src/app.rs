@@ -1,12 +1,20 @@
-//! Application state and the actions that change it. The views live in their own
-//! modules (`sidebar`, `editor`, `pages`, `search`, `dialogs`) as further `impl App` blocks.
+//! Application state and the actions that change it. Settings, tab helpers, and persistence
+//! live in `settings`, `tabs`, and `persistence`; the views live in `sidebar`, `editor`,
+//! `pages`, `search`, and `dialogs` as further `impl App` blocks.
 
 use crate::git::{self, Git};
+use crate::persistence::normalize;
+pub(crate) use crate::settings::SettingsTab;
+pub use crate::settings::{
+    FolderMenuItems, MenuConfig, NoteMenuItems, OpenIn, Repo, RightTab, Settings, SidebarTab, Sort, ThemeChoice, View,
+};
+pub(crate) use crate::tabs::{
+    move_tab, open_tab, ordered_mru_tabs, push_closed_tab, relocate_tabs, remove_tab, touch_mru, TabSwitcher,
+};
 use crate::theme;
 use crate::vault::{self, TrashItem, Vault};
 use crate::{attach, editor, time};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -15,244 +23,17 @@ use std::time::{Duration, Instant};
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 const TOAST_TIME: Duration = Duration::from_secs(5);
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum View {
-    Edit,
-    Preview,
-    Split,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ThemeChoice {
-    System,
-    Light,
-    Dark,
-}
-
-/// How a note opens.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OpenIn {
-    /// Whatever view was used last.
-    Last,
-    Edit,
-    Read,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sort {
-    Name,
-    Recent,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum RightTab {
-    #[default]
-    Links,
-    Outline,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SidebarTab {
-    #[default]
-    Files,
-    Tags,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) enum SettingsTab {
-    #[default]
-    General,
-    UiMenus,
-    Sync,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(default)]
-pub struct NoteMenuItems {
-    pub pin: bool,
-    pub tags: bool,
-    pub color: bool,
-    pub rename: bool,
-    pub duplicate: bool,
-    pub move_to: bool,
-    pub copy_to: bool,
-    pub word_wrap: bool,
-    pub attachments: bool,
-    pub copy_markdown: bool,
-    pub export_md: bool,
-    pub export_txt: bool,
-    pub copy_path: bool,
-    pub copy_relative_path: bool,
-    pub copy_wiki_link: bool,
-    pub open_external: bool,
-    pub reveal: bool,
-    pub trash: bool,
-}
-
-impl Default for NoteMenuItems {
-    fn default() -> Self {
-        NoteMenuItems {
-            pin: true,
-            tags: true,
-            color: true,
-            rename: true,
-            duplicate: true,
-            move_to: true,
-            copy_to: true,
-            word_wrap: true,
-            attachments: true,
-            copy_markdown: true,
-            export_md: false,
-            export_txt: false,
-            copy_path: true,
-            copy_relative_path: true,
-            copy_wiki_link: true,
-            open_external: true,
-            reveal: true,
-            trash: true,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(default)]
-pub struct FolderMenuItems {
-    pub new_note: bool,
-    pub new_folder: bool,
-    pub rename: bool,
-    pub move_to: bool,
-    pub copy_path: bool,
-    pub copy_relative_path: bool,
-    pub reveal: bool,
-    pub open_terminal: bool,
-    pub trash: bool,
-}
-
-impl Default for FolderMenuItems {
-    fn default() -> Self {
-        FolderMenuItems {
-            new_note: true,
-            new_folder: true,
-            rename: true,
-            move_to: true,
-            copy_path: true,
-            copy_relative_path: true,
-            reveal: true,
-            open_terminal: true,
-            trash: true,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(default)]
-pub struct VaultMenuItems {
-    pub copy_path: bool,
-    pub reveal: bool,
-    pub open_terminal: bool,
-    pub reload: bool,
-}
-
-impl Default for VaultMenuItems {
-    fn default() -> Self {
-        VaultMenuItems { copy_path: true, reveal: true, open_terminal: true, reload: true }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(default)]
-pub struct MenuConfig {
-    pub note_context: NoteMenuItems,
-    pub note_header: NoteMenuItems,
-    pub folder_context: FolderMenuItems,
-    pub vault_header: VaultMenuItems,
-}
-
-/// A vault in the repository switcher: a notes folder and the git remote it syncs with.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-pub struct Repo {
-    pub path: PathBuf,
-    /// The folder's `origin` remote, as last seen (empty if none).
-    pub url: String,
-}
-
-impl Repo {
-    pub fn name(&self) -> String {
-        self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub vault: Option<PathBuf>,
-    /// Vaults to switch between, each usually its own git repository.
-    pub repos: Vec<Repo>,
-    pub recent: Vec<PathBuf>,
-    pub last_note: Option<String>,
-    pub theme: ThemeChoice,
-    /// Colour scheme (Gruvbox, Nord, ...); `theme` picks its light or dark variant.
-    pub color_theme: theme::ThemeName,
-    pub font_size: f32,
-    pub view: View,
-    pub open_in: OpenIn,
-    pub show_sidebar: bool,
-    pub show_links: bool,
-    pub right_tab: RightTab,
-    pub sidebar_tab: SidebarTab,
-    pub daily_folder: String,
-    pub word_wrap: bool,
-    pub readable_width: bool,
-    pub render_mermaid: bool,
-    pub keep_in_dock: bool,
-    pub show_tabs: bool,
-    pub preview_tabs: bool,
-    pub tabs_by_vault: std::collections::BTreeMap<String, Vec<String>>,
-    pub menus: MenuConfig,
-    pub sort: Sort,
-    /// Folders open in the sidebar tree.
-    pub expanded: BTreeSet<String>,
-    pub auto_sync_minutes: u32,
-    pub sync_on_open: bool,
-    pub sync_on_close: bool,
-    /// Look for a new release when KartaMD starts.
-    pub check_updates: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            vault: None,
-            repos: Vec::new(),
-            recent: Vec::new(),
-            last_note: None,
-            theme: ThemeChoice::System,
-            color_theme: theme::ThemeName::Gruvbox,
-            font_size: 16.0,
-            view: View::Edit,
-            open_in: OpenIn::Last,
-            show_sidebar: true,
-            show_links: false,
-            right_tab: RightTab::Links,
-            sidebar_tab: SidebarTab::Files,
-            daily_folder: "Daily".to_string(),
-            word_wrap: true,
-            readable_width: true,
-            render_mermaid: true,
-            keep_in_dock: true,
-            show_tabs: true,
-            preview_tabs: true,
-            tabs_by_vault: std::collections::BTreeMap::new(),
-            menus: MenuConfig::default(),
-            sort: Sort::Name,
-            expanded: BTreeSet::new(),
-            auto_sync_minutes: 10,
-            sync_on_open: true,
-            sync_on_close: true,
-            check_updates: true,
-        }
-    }
+pub(crate) struct NoteDerived {
+    pub rev: u64,
+    pub text_len: usize,
+    pub words: usize,
+    pub chars: usize,
+    pub pinned: bool,
+    pub color: Option<String>,
+    pub tags: Vec<String>,
+    pub props: Vec<(String, String)>,
+    pub headings: Vec<crate::markdown::Heading>,
+    pub links: Vec<String>,
 }
 
 pub(crate) struct OpenNote {
@@ -262,6 +43,43 @@ pub(crate) struct OpenNote {
     /// The file used CRLF line endings; they are restored on save.
     pub crlf: bool,
     pub edited: Option<Instant>,
+    pub disk_stamp: Option<vault::DiskStamp>,
+    pub save_error: Option<String>,
+    pub external_conflict: bool,
+    pub retry_after: Option<Instant>,
+    pub retry_count: u8,
+    pub rev: u64,
+    pub derived: Option<NoteDerived>,
+}
+
+impl OpenNote {
+    pub(crate) fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    pub(crate) fn ensure_derived(&mut self) -> &NoteDerived {
+        let stale = match &self.derived {
+            Some(d) => d.rev != self.rev || d.text_len != self.text.len(),
+            None => true,
+        };
+        if stale {
+            let mut links = vault::extract_links(&self.text);
+            links.dedup();
+            self.derived = Some(NoteDerived {
+                rev: self.rev,
+                text_len: self.text.len(),
+                words: scrap_core::colors::strip(&self.text).split_whitespace().count(),
+                chars: self.text.chars().count(),
+                pinned: scrap_core::meta::pinned(&self.text),
+                color: scrap_core::meta::color(&self.text),
+                tags: scrap_core::meta::tags(&self.text),
+                props: scrap_core::meta::properties(&self.text),
+                headings: crate::markdown::headings(&self.text),
+                links,
+            });
+        }
+        self.derived.as_ref().unwrap()
+    }
 }
 
 /// What the main area shows.
@@ -286,6 +104,7 @@ pub(crate) enum Dialog {
     Clone { url: String, parent: Option<PathBuf> },
     EmptyTrash,
     DeleteForever { name: String },
+    ExternalConflict { rel: String },
 }
 
 #[derive(Clone, Debug)]
@@ -305,6 +124,9 @@ pub(crate) enum Action {
     DeleteForever(String),
     EmptyTrash,
     Save,
+    SaveForceOverwrite,
+    SaveConflictCopy,
+    ReloadFromDisk,
     Sync,
     Rescan,
     OpenVault,
@@ -382,12 +204,16 @@ pub(crate) struct Toast {
 pub(crate) struct SearchState {
     pub query: String,
     pub selected: usize,
+    pub cached_query: String,
+    pub cached_gen: Option<u64>,
+    pub cached_items: Vec<crate::search::SearchItem>,
+    pub cached_name_count: usize,
 }
 
-pub(crate) struct TabSwitcher {
-    pub items: Vec<String>,
-    pub selected: usize,
-    pub hold_ctrl: bool,
+impl SearchState {
+    pub fn with_query(query: String) -> Self {
+        SearchState { query, ..Default::default() }
+    }
 }
 
 #[derive(Default)]
@@ -401,6 +227,23 @@ pub(crate) struct FindState {
     pub jump: bool,
     /// Match count observed in Read view on the previous frame (when view == Preview).
     pub read_count: usize,
+    pub cached_key: (String, u64, usize, String),
+    pub cached_matches: Vec<(usize, usize)>,
+}
+
+impl FindState {
+    pub(crate) fn matches(&mut self, rel: &str, rev: u64, text: &str) -> &[(usize, usize)] {
+        let len = text.len();
+        if self.cached_key.0 != rel
+            || self.cached_key.1 != rev
+            || self.cached_key.2 != len
+            || self.cached_key.3 != self.query
+        {
+            self.cached_matches = find_matches(text, &self.query);
+            self.cached_key = (rel.to_string(), rev, len, self.query.clone());
+        }
+        &self.cached_matches
+    }
 }
 
 pub(crate) enum ZoomSource {
@@ -465,6 +308,8 @@ pub struct App {
     pub(crate) split_scroll: (f32, f32),
     pub(crate) split_max: (f32, f32),
     pub(crate) split_sync_target: Option<(bool, f32)>,
+    pub(crate) editor_layout: Option<editor::EditorLayoutCache>,
+    pub(crate) preview_cache: crate::markdown::PreviewCache,
     pub(crate) image_zoom: Option<ImageZoom>,
     pub(crate) dev: Option<crate::dev::Dev>,
     pub(crate) updater: crate::update::Updater,
@@ -520,6 +365,8 @@ impl App {
             split_scroll: (0.0, 0.0),
             split_max: (0.0, 0.0),
             split_sync_target: None,
+            editor_layout: None,
+            preview_cache: crate::markdown::PreviewCache::default(),
             image_zoom: None,
             dev: crate::dev::Dev::from_env(),
             updater: crate::update::Updater::new(),
@@ -566,7 +413,9 @@ impl App {
     // ---------------------------------------------------------------------
 
     pub(crate) fn open_vault(&mut self, path: PathBuf) {
-        self.save_now();
+        if self.vault.is_some() && !self.save_now() {
+            return;
+        }
         match Vault::open(path.clone()) {
             Ok(v) => {
                 self.vault = Some(v);
@@ -615,6 +464,8 @@ impl App {
                 self.split_scroll = (0.0, 0.0);
                 self.split_max = (0.0, 0.0);
                 self.split_sync_target = None;
+                self.editor_layout = None;
+                self.preview_cache.clear();
                 self.git.set_root(Some(path), &self.ctx);
                 self.sync_after_status = self.s.sync_on_open;
                 self.last_sync = Instant::now();
@@ -641,13 +492,28 @@ impl App {
     }
 
     pub(crate) fn open_with_mode(&mut self, rel: &str, push: bool, preview: bool) {
-        self.save_now();
+        if self.note.as_ref().is_some_and(|n| n.rel != rel) && !self.save_now() {
+            return;
+        }
         let Some(v) = &self.vault else { return };
-        match v.read(rel) {
-            Ok(raw) => {
+        match v.read_with_stamp(rel) {
+            Ok((raw, stamp)) => {
                 let (text, crlf) = normalize(raw);
                 let empty = text.trim().is_empty();
-                self.note = Some(OpenNote { rel: rel.to_string(), saved: text.clone(), text, crlf, edited: None });
+                self.note = Some(OpenNote {
+                    rel: rel.to_string(),
+                    saved: text.clone(),
+                    text,
+                    crlf,
+                    edited: None,
+                    disk_stamp: Some(stamp),
+                    save_error: None,
+                    external_conflict: false,
+                    retry_after: None,
+                    retry_count: 0,
+                    rev: 0,
+                    derived: None,
+                });
                 self.page = Page::Notes;
                 if push {
                     if !self.history.is_empty() {
@@ -674,6 +540,7 @@ impl App {
                     self.tab_mru.retain(|t| t != &replaced);
                 }
                 touch_mru(&mut self.tab_mru, rel);
+                crate::mermaid::active_note_changed(rel);
                 self.scroll_active_tab = true;
                 self.sync_saved_tabs();
                 if let Some(f) = &mut self.find {
@@ -702,52 +569,22 @@ impl App {
         }
     }
 
-    pub(crate) fn save_now(&mut self) {
-        let (Some(v), Some(n)) = (self.vault.as_mut(), self.note.as_mut()) else { return };
-        n.edited = None;
-        if n.text == n.saved {
-            return;
-        }
-        if self.preview_tab.as_deref() == Some(n.rel.as_str()) {
-            self.preview_tab = None;
-        }
-        let out = if n.crlf { n.text.replace('\n', "\r\n") } else { n.text.clone() };
-        match v.save(&n.rel, &out) {
-            Ok(()) => {
-                n.saved = n.text.clone();
-                self.unsynced = true;
-            }
-            Err(e) => {
-                let msg = format!("Could not save {}: {e}", n.rel);
-                self.error(msg);
-            }
-        }
-    }
-
-    /// Picks up on-disk changes to the open note, unless it has unsaved edits.
-    fn reload_current(&mut self) {
-        let Some(v) = &self.vault else { return };
-        let Some(n) = &mut self.note else { return };
-        if n.text != n.saved {
-            return;
-        }
-        match v.read(&n.rel) {
-            Ok(raw) => {
-                let (text, crlf) = normalize(raw);
-                if text != n.saved {
-                    n.text = text.clone();
-                    n.saved = text;
-                    n.crlf = crlf;
-                }
-            }
-            Err(_) => self.note = None,
-        }
-    }
-
     pub(crate) fn rescan(&mut self) {
+        self.rescan_mode(false);
+    }
+
+    pub(crate) fn rescan_full(&mut self) {
+        self.rescan_mode(true);
+    }
+
+    fn rescan_mode(&mut self, full: bool) {
         self.save_now();
         if let Some(v) = &mut self.vault {
-            v.rescan();
+            if full {
+                v.full_rescan();
+            } else {
+                v.rescan();
+            }
             self.tabs.retain(|t| v.index_of(t).is_some());
             self.tab_mru.retain(|t| v.index_of(t).is_some());
             self.closed_tabs.retain(|t| v.index_of(t).is_some());
@@ -897,6 +734,7 @@ impl App {
             if let Some(n) = &mut self.note {
                 if let Some(text) = scrap_core::lists::toggle_task(&n.text, nth) {
                     n.text = text;
+                    n.touch();
                     self.save_now();
                 }
             }
@@ -1045,7 +883,7 @@ impl App {
             }
             Action::Export(rel, txt) => self.export(&rel, txt),
             Action::SearchFor(query) => {
-                self.search = Some(SearchState { query, selected: 0 });
+                self.search = Some(SearchState::with_query(query));
             }
             Action::AttachFiles(paths) => {
                 let paths = paths.or_else(|| rfd::FileDialog::new().set_title("Attach files").pick_files());
@@ -1072,9 +910,17 @@ impl App {
             Action::DeleteForever(name) => self.dialog = Some(Dialog::DeleteForever { name }),
             Action::EmptyTrash => self.dialog = Some(Dialog::EmptyTrash),
             Action::Save => {
-                self.save_now();
-                self.info("Saved");
+                if self.save_now() {
+                    self.info("Saved");
+                }
             }
+            Action::SaveForceOverwrite => {
+                if self.save_now_inner(true) {
+                    self.info("Saved (overwrote disk copy)");
+                }
+            }
+            Action::SaveConflictCopy => self.save_conflict_copy(),
+            Action::ReloadFromDisk => self.reload_from_disk(),
             Action::Sync => self.sync(),
             Action::CheckUpdates => self.updater.check(&self.ctx),
             Action::InstallUpdate => {
@@ -1087,7 +933,7 @@ impl App {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
-            Action::Rescan => self.rescan(),
+            Action::Rescan => self.rescan_full(),
             Action::OpenVault => {
                 if let Some(path) = rfd::FileDialog::new().set_title("Open folder as vault").pick_folder() {
                     self.open_vault(path);
@@ -1267,8 +1113,8 @@ impl App {
             }
             Action::CloseTab(rel) => {
                 let is_active = self.note.as_ref().is_some_and(|n| n.rel == rel);
-                if is_active {
-                    self.save_now();
+                if is_active && !self.save_now() {
+                    return;
                 }
                 let active_rel = self.note.as_ref().map(|n| n.rel.clone());
                 let existed = self.tabs.iter().any(|t| t == &rel);
@@ -1291,7 +1137,9 @@ impl App {
                 self.sync_saved_tabs();
             }
             Action::CloseOtherTabs(rel) => {
-                self.save_now();
+                if self.note.as_ref().is_some_and(|n| n.rel != rel) && !self.save_now() {
+                    return;
+                }
                 for t in self.tabs.iter().filter(|t| *t != &rel).cloned().collect::<Vec<_>>() {
                     push_closed_tab(&mut self.closed_tabs, &t);
                 }
@@ -1306,7 +1154,9 @@ impl App {
                 self.sync_saved_tabs();
             }
             Action::CloseAllTabs => {
-                self.save_now();
+                if !self.save_now() {
+                    return;
+                }
                 for t in std::mem::take(&mut self.tabs) {
                     push_closed_tab(&mut self.closed_tabs, &t);
                 }
@@ -1434,6 +1284,7 @@ impl App {
     pub(crate) fn update_note(&mut self, rel: &str, change: impl Fn(&str) -> String) {
         if let Some(n) = self.note.as_mut().filter(|n| n.rel == rel) {
             n.text = change(&n.text);
+            n.touch();
             self.save_now();
             return;
         }
@@ -1459,7 +1310,7 @@ impl App {
             return;
         };
         let out = if txt { scrap_core::meta::plain_text(&text) } else { scrap_core::colors::strip(&text) };
-        match std::fs::write(&path, out) {
+        match scrap_core::vault::atomic_write(&path, out.as_bytes()) {
             Ok(()) => self.info(format!("Exported to {}", path.display())),
             Err(e) => self.error(format!("Could not export: {e}")),
         }
@@ -1679,6 +1530,7 @@ impl App {
                 }
                 self.refresh_trash();
             }
+            Dialog::ExternalConflict { .. } => {}
         }
     }
 
@@ -1692,7 +1544,9 @@ impl App {
             self.error(format!("{} no longer exists. Remove it from the list in Settings.", path.display()));
             return;
         }
-        self.save_now();
+        if !self.save_now() {
+            return;
+        }
         let has_remote = self.git.status.as_ref().is_some_and(|s| s.is_repo && s.remote.is_some());
         if self.unsynced && has_remote && self.git.busy.is_none() {
             if let Some(v) = &self.vault {
@@ -1853,6 +1707,13 @@ impl App {
     }
 
     fn timers(&mut self, ctx: &egui::Context) {
+        if let Some(n) = &mut self.note {
+            if n.edited.is_some() && n.save_error.is_some() && !n.external_conflict {
+                n.save_error = None;
+                n.retry_after = None;
+                n.retry_count = 0;
+            }
+        }
         if let (Some(n), Some(prev)) = (&self.note, &self.preview_tab) {
             if n.rel == *prev && (n.edited.is_some() || n.text != n.saved) {
                 self.preview_tab = None;
@@ -1863,6 +1724,13 @@ impl App {
                 self.save_now();
             } else {
                 ctx.request_repaint_after(AUTOSAVE_DELAY - elapsed);
+            }
+        } else if let Some(retry_at) = self.note.as_ref().and_then(|n| n.retry_after) {
+            let now = Instant::now();
+            if now >= retry_at {
+                self.save_now();
+            } else {
+                ctx.request_repaint_after(retry_at - now);
             }
         }
 
@@ -1954,6 +1822,7 @@ impl App {
             let rel = n.rel.clone();
             n.text = next.clone();
             n.edited = Some(Instant::now());
+            n.touch();
             (rel, old, next, (c_start, c_end))
         };
         self.push_undo_snapshot(&rel, old_text, cursor);
@@ -1981,6 +1850,7 @@ impl App {
             }
             let old = std::mem::replace(&mut n.text, next);
             n.edited = Some(Instant::now());
+            n.touch();
             (n.rel.clone(), old, count)
         };
         self.push_undo_snapshot(&rel, old_text, (0, 0));
@@ -2066,16 +1936,20 @@ impl eframe::App for App {
         self.update_title(&ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            #[cfg(target_os = "macos")]
-            if self.s.keep_in_dock && self.restart.is_none() && self.dev.is_none() {
-                self.save_now();
+            let saved = self.dev.is_some() || self.save_now();
+            if !saved {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                crate::reveal::hide_app();
             } else {
+                #[cfg(target_os = "macos")]
+                if self.s.keep_in_dock && self.restart.is_none() && self.dev.is_none() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    crate::reveal::hide_app();
+                } else {
+                    self.on_close();
+                }
+                #[cfg(not(target_os = "macos"))]
                 self.on_close();
             }
-            #[cfg(not(target_os = "macos"))]
-            self.on_close();
         }
         self.dev_after(&ctx);
     }
@@ -2100,14 +1974,6 @@ pub(crate) fn vault_name(v: &Vault) -> String {
 
 fn v_is_note(rel: &str) -> bool {
     rel.to_ascii_lowercase().ends_with(".md")
-}
-
-fn normalize(raw: String) -> (String, bool) {
-    if raw.contains("\r\n") {
-        (raw.replace("\r\n", "\n"), true)
-    } else {
-        (raw, false)
-    }
 }
 
 pub(crate) fn collect_dirs(dir: &vault::Dir, out: &mut BTreeSet<String>) {
@@ -2184,105 +2050,6 @@ fn wiki_link_for(v: &Vault, rel: &str) -> String {
     } else {
         format!("[[{stem}]]")
     }
-}
-
-/// Opens `rel` in `tabs`, reusing the current preview tab slot when `preview` is true.
-/// Returns the replaced preview tab path, if any.
-fn open_tab(tabs: &mut Vec<String>, preview_tab: &mut Option<String>, rel: &str, preview: bool) -> Option<String> {
-    if tabs.iter().any(|t| t == rel) {
-        if !preview && preview_tab.as_deref() == Some(rel) {
-            *preview_tab = None;
-        }
-        return None;
-    }
-    if preview {
-        if let Some(old) = preview_tab.take() {
-            if let Some(idx) = tabs.iter().position(|t| t == &old) {
-                tabs[idx] = rel.to_string();
-                *preview_tab = Some(rel.to_string());
-                return Some(old);
-            }
-        }
-        tabs.push(rel.to_string());
-        *preview_tab = Some(rel.to_string());
-        None
-    } else {
-        tabs.push(rel.to_string());
-        None
-    }
-}
-
-fn push_closed_tab(closed: &mut Vec<String>, rel: &str) {
-    closed.retain(|t| t != rel);
-    closed.push(rel.to_string());
-    if closed.len() > 20 {
-        let extra = closed.len() - 20;
-        closed.drain(0..extra);
-    }
-}
-
-fn touch_mru(mru: &mut Vec<String>, rel: &str) {
-    mru.retain(|t| t != rel);
-    mru.insert(0, rel.to_string());
-}
-
-fn ordered_mru_tabs(tabs: &[String], mru: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(tabs.len());
-    for m in mru {
-        if tabs.iter().any(|t| t == m) && !out.contains(m) {
-            out.push(m.clone());
-        }
-    }
-    for t in tabs {
-        if !out.contains(t) {
-            out.push(t.clone());
-        }
-    }
-    out
-}
-
-fn move_tab(tabs: &mut [String], rel: &str, delta: isize) -> bool {
-    let Some(pos) = tabs.iter().position(|t| t == rel) else { return false };
-    let target = pos as isize + delta;
-    if target < 0 || target >= tabs.len() as isize {
-        return false;
-    }
-    tabs.swap(pos, target as usize);
-    true
-}
-
-/// Removes `rel` from `tabs`. If `rel` was active, returns `Some(next_active)`.
-fn remove_tab(tabs: &mut Vec<String>, rel: &str, active: Option<&str>) -> Option<Option<String>> {
-    let pos = tabs.iter().position(|t| t == rel)?;
-    tabs.remove(pos);
-    if active == Some(rel) {
-        let next = if tabs.is_empty() {
-            None
-        } else {
-            Some(tabs[pos.min(tabs.len() - 1)].clone())
-        };
-        Some(next)
-    } else {
-        None
-    }
-}
-
-fn relocate_tabs(tabs: &mut Vec<String>, rel: &str, new_rel: &str) {
-    let prefix = format!("{rel}/");
-    let mut out = Vec::with_capacity(tabs.len());
-    for t in tabs.drain(..) {
-        let updated = if t == rel {
-            new_rel.to_string()
-        } else if let Some(rest) = t.strip_prefix(&prefix) {
-            format!("{new_rel}/{rest}")
-        } else {
-            t
-        };
-        if !out.contains(&updated) {
-            out.push(updated);
-        }
-    }
-    *tabs = out;
 }
 
 fn format_path(root: &std::path::Path, rel: &str, relative: bool) -> String {
@@ -2372,30 +2139,6 @@ mod tests {
     }
 
     #[test]
-    fn word_wrap_defaults_to_true() {
-        let def = Settings::default();
-        assert!(def.word_wrap);
-        assert!(def.readable_width);
-        assert!(def.render_mermaid);
-        assert!(def.keep_in_dock);
-        assert!(def.show_tabs);
-        assert!(def.preview_tabs);
-        assert_eq!(def.right_tab, RightTab::Links);
-        assert_eq!(def.sidebar_tab, SidebarTab::Files);
-        assert_eq!(def.daily_folder, "Daily");
-        let parsed: Settings = serde_json::from_str("{}").unwrap();
-        assert!(parsed.word_wrap);
-        assert!(parsed.readable_width);
-        assert!(parsed.render_mermaid);
-        assert!(parsed.keep_in_dock);
-        assert!(parsed.show_tabs);
-        assert!(parsed.preview_tabs);
-        assert_eq!(parsed.right_tab, RightTab::Links);
-        assert_eq!(parsed.sidebar_tab, SidebarTab::Files);
-        assert_eq!(parsed.daily_folder, "Daily");
-    }
-
-    #[test]
     fn replaces_all_matches_case_insensitive() {
         let (out, count) = replace_all_matches("Árbol y árbol y roca", "árbol", "pino");
         assert_eq!(count, 2);
@@ -2403,107 +2146,5 @@ mod tests {
         let (same, zero) = replace_all_matches("hola", "adios", "x");
         assert_eq!(zero, 0);
         assert_eq!(same, "hola");
-    }
-
-    #[test]
-    fn menu_config_defaults_and_deserialization() {
-        let def = MenuConfig::default();
-        assert!(!def.note_context.export_md);
-        assert!(!def.note_context.export_txt);
-        assert!(!def.note_header.export_md);
-        assert!(!def.note_header.export_txt);
-        assert!(def.note_context.pin);
-        assert!(def.note_context.copy_path);
-        assert!(def.note_header.word_wrap);
-        assert!(def.folder_context.open_terminal);
-        assert!(def.vault_header.reload);
-        let parsed: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(parsed.menus, def);
-    }
-
-    #[test]
-    fn tab_helpers_open_close_and_relocate() {
-        let mut tabs = Vec::new();
-        let mut preview = None;
-        open_tab(&mut tabs, &mut preview, "a.md", false);
-        open_tab(&mut tabs, &mut preview, "dir/b.md", false);
-        open_tab(&mut tabs, &mut preview, "a.md", false);
-        assert_eq!(tabs, vec!["a.md", "dir/b.md"]);
-
-        assert_eq!(remove_tab(&mut tabs, "dir/b.md", Some("a.md")), None);
-        assert_eq!(tabs, vec!["a.md"]);
-
-        open_tab(&mut tabs, &mut preview, "dir/b.md", false);
-        open_tab(&mut tabs, &mut preview, "dir/c.md", false);
-        assert_eq!(remove_tab(&mut tabs, "dir/b.md", Some("dir/b.md")), Some(Some("dir/c.md".into())));
-        relocate_tabs(&mut tabs, "dir", "moved");
-        assert_eq!(tabs, vec!["a.md", "moved/c.md"]);
-        assert_eq!(remove_tab(&mut tabs, "moved/c.md", Some("moved/c.md")), Some(Some("a.md".into())));
-        assert_eq!(remove_tab(&mut tabs, "a.md", Some("a.md")), Some(None));
-        assert!(tabs.is_empty());
-    }
-
-    #[test]
-    fn preview_tab_replace_and_promote() {
-        let mut tabs = Vec::new();
-        let mut preview = None;
-
-        // Open A as preview
-        assert_eq!(open_tab(&mut tabs, &mut preview, "a.md", true), None);
-        assert_eq!(tabs, vec!["a.md"]);
-        assert_eq!(preview.as_deref(), Some("a.md"));
-
-        // Opening B as preview replaces A
-        assert_eq!(open_tab(&mut tabs, &mut preview, "b.md", true), Some("a.md".into()));
-        assert_eq!(tabs, vec!["b.md"]);
-        assert_eq!(preview.as_deref(), Some("b.md"));
-
-        // Promoting B makes it permanent
-        assert_eq!(open_tab(&mut tabs, &mut preview, "b.md", false), None);
-        assert_eq!(tabs, vec!["b.md"]);
-        assert_eq!(preview, None);
-
-        // Opening C as preview keeps permanent B
-        assert_eq!(open_tab(&mut tabs, &mut preview, "c.md", true), None);
-        assert_eq!(tabs, vec!["b.md", "c.md"]);
-        assert_eq!(preview.as_deref(), Some("c.md"));
-
-        // Clicking permanent B again keeps C as preview
-        assert_eq!(open_tab(&mut tabs, &mut preview, "b.md", true), None);
-        assert_eq!(tabs, vec!["b.md", "c.md"]);
-        assert_eq!(preview.as_deref(), Some("c.md"));
-
-        // Opening D as preview replaces C
-        assert_eq!(open_tab(&mut tabs, &mut preview, "d.md", true), Some("c.md".into()));
-        assert_eq!(tabs, vec!["b.md", "d.md"]);
-        assert_eq!(preview.as_deref(), Some("d.md"));
-    }
-
-    #[test]
-    fn tab_mru_and_reorder_helpers() {
-        let mut mru = Vec::new();
-        touch_mru(&mut mru, "a.md");
-        touch_mru(&mut mru, "b.md");
-        touch_mru(&mut mru, "c.md");
-        touch_mru(&mut mru, "a.md");
-        assert_eq!(mru, vec!["a.md", "c.md", "b.md"]);
-
-        let mut tabs = vec!["b.md".into(), "c.md".into(), "d.md".into(), "a.md".into()];
-        assert_eq!(ordered_mru_tabs(&tabs, &mru), vec!["a.md", "c.md", "b.md", "d.md"]);
-
-        assert!(!move_tab(&mut tabs, "b.md", -1));
-        assert!(move_tab(&mut tabs, "b.md", 1));
-        assert_eq!(tabs, vec!["c.md", "b.md", "d.md", "a.md"]);
-        assert!(!move_tab(&mut tabs, "a.md", 1));
-        assert!(move_tab(&mut tabs, "a.md", -1));
-        assert_eq!(tabs, vec!["c.md", "b.md", "a.md", "d.md"]);
-
-        let mut closed = Vec::new();
-        for i in 0..25 {
-            push_closed_tab(&mut closed, &format!("{i}.md"));
-        }
-        assert_eq!(closed.len(), 20);
-        assert_eq!(closed.first().map(String::as_str), Some("5.md"));
-        assert_eq!(closed.last().map(String::as_str), Some("24.md"));
     }
 }

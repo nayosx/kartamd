@@ -620,10 +620,14 @@ impl App {
 
     pub(crate) fn links_ui(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
-        let (Some(v), Some(n)) = (&self.vault, &self.note) else { return };
-        let key = (n.rel.clone(), v.generation);
+        let (Some(v), Some(n)) = (&self.vault, &mut self.note) else { return };
+        let rel = n.rel.clone();
+        let d = n.ensure_derived();
+        let cached_headings = d.headings.clone();
+        let cached_links = d.links.clone();
+        let key = (rel.clone(), v.generation);
         if self.backlinks_key != key {
-            self.backlinks = v.index_of(&n.rel).map(|i| v.backlinks(i)).unwrap_or_default();
+            self.backlinks = v.index_of(&rel).map(|i| v.backlinks(i)).unwrap_or_default();
             self.backlinks_key = key;
         }
         let mut actions = Vec::new();
@@ -646,11 +650,10 @@ impl App {
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             if self.s.right_tab == RightTab::Outline {
-                let hs = crate::markdown::headings(&n.text);
-                if hs.is_empty() {
+                if cached_headings.is_empty() {
                     ui.label(RichText::new("No headings in this note yet. Add # Headings to build an outline.").color(p.muted));
                 }
-                for h in hs {
+                for h in &cached_headings {
                     let level_tag = format!("H{}", h.level);
                     let mut row = Row::new(icon::HASH, &h.title);
                     row.indent = h.level.saturating_sub(1) as f32 * 12.0;
@@ -678,14 +681,12 @@ impl App {
             }
             ui.add_space(14.0);
             widgets::section_label(ui, "Links in this note");
-            let mut links = vault::extract_links(&n.text);
-            links.dedup();
-            if links.is_empty() {
+            if cached_links.is_empty() {
                 ui.label(RichText::new("Link to another note with [[Note name]].").color(p.muted));
             }
-            for link in links {
-                let exists = v.resolve(&link).is_some();
-                let mut row = Row::new(if exists { icon::FILE_TEXT } else { icon::FILE_DASHED }, &link);
+            for link in &cached_links {
+                let exists = v.resolve(link).is_some();
+                let mut row = Row::new(if exists { icon::FILE_TEXT } else { icon::FILE_DASHED }, link);
                 row.tint = Some(if exists { p.aqua } else { p.faint });
                 row.detail = (!exists).then_some("create");
                 let resp = widgets::row(ui, row);

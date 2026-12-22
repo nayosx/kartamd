@@ -96,9 +96,12 @@ impl App {
     }
 
     /// The open note's background: the page colour tinted with the note's colour, if it has one.
-    fn note_background(&self, ctx: &egui::Context) -> Color32 {
+    fn note_background(&mut self, ctx: &egui::Context) -> Color32 {
         let p = theme::palette(ctx);
-        let tint = self.note.as_ref().and_then(|n| scrap_core::meta::color(&n.text)).and_then(|c| p.text_color(&c));
+        let tint = self
+            .note
+            .as_mut()
+            .and_then(|n| n.ensure_derived().color.as_deref().and_then(|c| p.text_color(c)));
         match tint {
             Some(c) => mix(p.bg, c, if ctx.theme() == egui::Theme::Dark { 0.13 } else { 0.16 }),
             None => p.bg,
@@ -664,13 +667,14 @@ impl App {
 
     fn note_bar(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
-        let Some(n) = &self.note else { return };
+        let Some(n) = &mut self.note else { return };
         let rel = n.rel.clone();
         let dirty = n.text != n.saved;
-        let pinned = scrap_core::meta::pinned(&n.text);
-        let color = scrap_core::meta::color(&n.text);
-        let tags = scrap_core::meta::tags(&n.text);
-        let props = scrap_core::meta::properties(&n.text);
+        let d = n.ensure_derived();
+        let pinned = d.pinned;
+        let color = d.color.clone();
+        let tags = d.tags.clone();
+        let props = d.props.clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             self.sidebar_toggle(ui);
@@ -866,7 +870,7 @@ impl App {
         let total = if is_preview {
             f.read_count
         } else {
-            crate::app::find_matches(&n.text, &f.query).len()
+            f.matches(&n.rel, n.rev, &n.text).len()
         };
         if total > 0 {
             f.current %= total;
@@ -1007,26 +1011,48 @@ impl App {
 
     fn note_footer(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
-        let Some(n) = &self.note else { return };
-        // Colour tags aren't words.
-        let words = scrap_core::colors::strip(&n.text).split_whitespace().count();
-        let chars = n.text.chars().count();
+        let Some(n) = &mut self.note else { return };
+        let rel = n.rel.clone();
+        let is_dirty = n.text != n.saved;
+        let save_err = n.save_error.clone();
+        let d = n.ensure_derived();
+        let words = d.words;
+        let chars = d.chars;
         let edited = self
             .vault
             .as_ref()
-            .and_then(|v| v.index_of(&n.rel).map(|i| v.notes[i].modified))
+            .and_then(|v| v.index_of(&rel).map(|i| v.notes[i].modified))
             .map(crate::time::ago)
             .unwrap_or_default();
         let mut parts = Vec::new();
-        if n.text != n.saved {
-            parts.push("Saving…".to_string());
-        } else if !edited.is_empty() {
-            parts.push(format!("Edited {edited}"));
+        if save_err.is_none() {
+            if is_dirty {
+                parts.push("Saving…".to_string());
+            } else if !edited.is_empty() {
+                parts.push(format!("Edited {edited}"));
+            }
         }
         parts.push(format!("{} word{}", thousands(words), if words == 1 { "" } else { "s" }));
         parts.push(format!("{} character{}", thousands(chars), if chars == 1 { "" } else { "s" }));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(parts.join("  ·  ")).size(11.5).color(p.faint));
+            if let Some(err) = save_err {
+                ui.add_space(10.0);
+                let resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("{} Save failed", icon::WARNING_CIRCLE))
+                                .size(11.5)
+                                .color(p.danger),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(format!("{err}\nClick to retry"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    self.actions.push(Action::Save);
+                }
+            }
         });
     }
 
@@ -1090,13 +1116,17 @@ impl App {
 
         let (uri, is_svg) = match &z.source {
             crate::app::ZoomSource::Bytes { uri, bytes } => {
+                crate::mermaid::pin_zoom_uri(ctx, Some(uri));
                 if !z.bytes_registered {
                     ctx.include_bytes(uri.clone(), bytes.clone());
                     z.bytes_registered = true;
                 }
                 (uri.clone(), true)
             }
-            crate::app::ZoomSource::Uri(uri) => (uri.clone(), false),
+            crate::app::ZoomSource::Uri(uri) => {
+                crate::mermaid::pin_zoom_uri(ctx, None);
+                (uri.clone(), false)
+            }
         };
         if z.natural_size.is_none() {
             if let Ok(egui::load::TexturePoll::Ready { texture }) =
@@ -1307,6 +1337,9 @@ impl App {
                 );
             });
         if close || modal.should_close() {
+            if is_svg {
+                crate::mermaid::pin_zoom_uri(ctx, None);
+            }
             self.image_zoom = None;
         }
     }

@@ -39,15 +39,15 @@ pub fn open_terminal(path: &Path) -> io::Result<()> {
     let dir = if path.is_file() { path.parent().unwrap_or(&path) } else { &path };
     #[cfg(target_os = "macos")]
     {
-        return Command::new("open").args(["-a", "Terminal"]).arg(dir).spawn().map(drop);
+        Command::new("open").args(["-a", "Terminal"]).arg(dir).spawn().map(drop)
     }
     #[cfg(windows)]
     {
-        return Command::new("cmd")
+        Command::new("cmd")
             .args(["/C", "start", "cmd", "/K", "cd", "/D"])
             .arg(dir)
             .spawn()
-            .map(drop);
+            .map(drop)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

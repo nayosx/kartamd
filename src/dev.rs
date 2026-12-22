@@ -1,7 +1,8 @@
-//! Screenshots for development and docs. With `SCRAP_SCREENSHOT=out.png` the app sets
-//! itself up as `SCRAP_DEMO` describes, saves a screenshot of its window and quits.
+//! Screenshots for development and docs. With `KARTAMD_SCREENSHOT=out.png` (or legacy
+//! `SCRAP_SCREENSHOT`) the app sets itself up as `KARTAMD_DEMO` (or legacy `SCRAP_DEMO`)
+//! describes, saves a screenshot of its window and quits.
 //!
-//! `SCRAP_DEMO` is a `;`-separated list of: `open:<note path>`, `view:edit|read|split`,
+//! `KARTAMD_DEMO` is a `;`-separated list of: `open:<note path>`, `view:edit|read|split`,
 //! `search:<query>`, `page:trash|settings`, `theme:light|dark`, `move:<path>`,
 //! `delete:<path>`, `links`, `nosidebar`, `expand:<folder>`, `select:<from>-<to>`,
 //! `fmt:bold|italic|heading|list|check|undo|redo|nocolor|<colour name>`,
@@ -26,8 +27,9 @@ const SETTLE_FRAMES: u32 = 45;
 
 impl Dev {
     pub fn from_env() -> Option<Self> {
-        let out = std::env::var_os("SCRAP_SCREENSHOT")?;
-        let script = std::env::var("SCRAP_DEMO")
+        let out = std::env::var_os("KARTAMD_SCREENSHOT").or_else(|| std::env::var_os("SCRAP_SCREENSHOT"))?;
+        let script = std::env::var("KARTAMD_DEMO")
+            .or_else(|_| std::env::var("SCRAP_DEMO"))
             .unwrap_or_default()
             .split(';')
             .map(str::trim)
@@ -88,7 +90,7 @@ impl App {
                     _ => View::Edit,
                 }
             }
-            "search" => self.search = Some(SearchState { query: arg.to_string(), selected: 0 }),
+            "search" => self.search = Some(SearchState::with_query(arg.to_string())),
             "page" => self.run(Action::Page(if arg == "trash" { Page::Trash } else { Page::Settings })),
             "checkupdate" => self.updater.check(ctx),
             "palette" => {
@@ -154,7 +156,9 @@ impl App {
                 self.format(op);
             }
             "addimage" => self.run(Action::AddImages(Some(vec![PathBuf::from(arg)]))),
-            "save" => self.save_now(),
+            "save" => {
+                self.save_now();
+            }
             _ => eprintln!("unknown SCRAP_DEMO command: {cmd}"),
         }
     }

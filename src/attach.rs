@@ -63,7 +63,7 @@ fn import_bytes(vault: &Path, bytes: &[u8], label: &str) -> Result<String, Strin
     // GIFs keep their animation; everything else is re-encoded at a sensible size.
     if format == ImageFormat::Gif {
         let rel = attachments::free_name(vault, &stamp, "gif").map_err(|e| e.to_string())?;
-        std::fs::write(vault.join(&rel), bytes).map_err(|e| e.to_string())?;
+        scrap_core::vault::atomic_write(&vault.join(&rel), bytes).map_err(|e| e.to_string())?;
         return Ok(rel);
     }
     let img = decode(bytes).map_err(|e| format!("Couldn't decode {label}: {e}"))?;

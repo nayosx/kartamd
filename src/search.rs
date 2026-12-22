@@ -10,7 +10,8 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, Stroke, TextFormat,
 };
 
-enum Item {
+#[derive(Clone)]
+pub(crate) enum SearchItem {
     /// A note, optionally with the matching line.
     Note { index: usize, line: Option<String> },
     Create(String),
@@ -19,20 +20,20 @@ enum Item {
 const MAX_NAMES: usize = 8;
 const MAX_LINES: usize = 40;
 
-fn results(v: &Vault, query: &str) -> (Vec<Item>, usize) {
+fn results(v: &Vault, query: &str) -> (Vec<SearchItem>, usize) {
     let q = query.trim();
     let mut items = Vec::new();
     if q.is_empty() {
         let mut recent: Vec<usize> = (0..v.notes.len()).collect();
         recent.sort_by(|&a, &b| v.notes[b].modified.cmp(&v.notes[a].modified));
         recent.sort_by_key(|&i| !v.notes[i].pinned());
-        items.extend(recent.into_iter().take(12).map(|index| Item::Note { index, line: None }));
+        items.extend(recent.into_iter().take(12).map(|index| SearchItem::Note { index, line: None }));
         let n = items.len();
         return (items, n);
     }
     // #tag: the notes with that tag, each with its tags.
     if scrap_core::meta::tag_query(q).is_some() {
-        items.extend(v.search(q, 50).into_iter().map(|h| Item::Note { index: h.note, line: Some(h.text) }));
+        items.extend(v.search(q, 50).into_iter().map(|h| SearchItem::Note { index: h.note, line: Some(h.text) }));
         return (items, 0);
     }
     let mut names: Vec<(i32, usize)> = v
@@ -42,16 +43,16 @@ fn results(v: &Vault, query: &str) -> (Vec<Item>, usize) {
         .filter_map(|(i, n)| vault::fuzzy(n.rel.trim_end_matches(".md"), q).map(|s| (s, i)))
         .collect();
     names.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| v.notes[a.1].rel.cmp(&v.notes[b.1].rel)));
-    items.extend(names.iter().take(MAX_NAMES).map(|&(_, index)| Item::Note { index, line: None }));
+    items.extend(names.iter().take(MAX_NAMES).map(|&(_, index)| SearchItem::Note { index, line: None }));
     let name_count = items.len();
     for hit in v.search(q, MAX_LINES * 2) {
         if !hit.text.is_empty() && items.len() - name_count < MAX_LINES {
-            items.push(Item::Note { index: hit.note, line: Some(hit.text) });
+            items.push(SearchItem::Note { index: hit.note, line: Some(hit.text) });
         }
     }
     let exact = v.notes.iter().any(|n| n.name.eq_ignore_ascii_case(q));
     if !exact {
-        items.push(Item::Create(q.to_string()));
+        items.push(SearchItem::Create(q.to_string()));
     }
     (items, name_count)
 }
@@ -61,7 +62,15 @@ impl App {
         let Some(v) = &self.vault else { return };
         let Some(st) = &mut self.search else { return };
         let p = theme::palette(ctx);
-        let (items, name_count) = results(v, &st.query);
+        if st.cached_gen != Some(v.generation) || st.cached_query != st.query {
+            let (items, name_count) = results(v, &st.query);
+            st.cached_items = items;
+            st.cached_name_count = name_count;
+            st.cached_query = st.query.clone();
+            st.cached_gen = Some(v.generation);
+        }
+        let items = &st.cached_items;
+        let name_count = st.cached_name_count;
 
         let key = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let (down, up) = (key(Key::ArrowDown), key(Key::ArrowUp));
@@ -128,7 +137,7 @@ impl App {
                                 group(ui, title);
                             }
                         }
-                        if k == name_count && k < items.len() && matches!(item, Item::Note { line: Some(_), .. }) {
+                        if k == name_count && k < items.len() && matches!(item, SearchItem::Note { line: Some(_), .. }) {
                             group(ui, "In notes");
                         }
                         let resp = item_ui(ui, v, item, k == st.selected, &q, &p);
@@ -156,7 +165,7 @@ impl App {
 
         if enter {
             if shift && !st.query.trim().is_empty() {
-                picked = items.iter().position(|i| matches!(i, Item::Create(_))).or(Some(usize::MAX));
+                picked = items.iter().position(|i| matches!(i, SearchItem::Create(_))).or(Some(usize::MAX));
             } else {
                 picked = Some(st.selected);
             }
@@ -164,8 +173,8 @@ impl App {
         let query = st.query.trim().to_string();
         let close = modal.should_close() || picked.is_some();
         let action = picked.map(|k| match items.get(k) {
-            Some(Item::Note { index, .. }) => Action::OpenPreview(v.notes[*index].rel.clone()),
-            Some(Item::Create(name)) => Action::Link(format!("wiki:{name}")),
+            Some(SearchItem::Note { index, .. }) => Action::OpenPreview(v.notes[*index].rel.clone()),
+            Some(SearchItem::Create(name)) => Action::Link(format!("wiki:{name}")),
             None => Action::Link(format!("wiki:{query}")),
         });
         if close {
@@ -188,8 +197,8 @@ fn group(ui: &mut egui::Ui, title: &str) {
     });
 }
 
-fn item_ui(ui: &mut egui::Ui, v: &Vault, item: &Item, selected: bool, q: &str, p: &Palette) -> egui::Response {
-    let line = matches!(item, Item::Note { line: Some(_), .. });
+fn item_ui(ui: &mut egui::Ui, v: &Vault, item: &SearchItem, selected: bool, q: &str, p: &Palette) -> egui::Response {
+    let line = matches!(item, SearchItem::Note { line: Some(_), .. });
     let height = if line { 50.0 } else { 36.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -203,7 +212,7 @@ fn item_ui(ui: &mut egui::Ui, v: &Vault, item: &Item, selected: bool, q: &str, p
     let text_x = x + 26.0;
     let width = rect.right() - text_x - 12.0;
     match item {
-        Item::Note { index, line } => {
+        SearchItem::Note { index, line } => {
             let note = &v.notes[*index];
             let folder = vault::parent(&note.rel);
             let top = if line.is_some() { rect.top() + 16.0 } else { rect.center().y };
@@ -223,7 +232,7 @@ fn item_ui(ui: &mut egui::Ui, v: &Vault, item: &Item, selected: bool, q: &str, p
                 painter.galley(Pos2::new(text_x, rect.top() + 28.0), g, p.muted);
             }
         }
-        Item::Create(name) => {
+        SearchItem::Create(name) => {
             painter.text(Pos2::new(x + 8.0, rect.center().y), Align2::CENTER_CENTER, icon::PLUS, FontId::proportional(16.0), p.accent);
             let mut job = LayoutJob::default();
             job.append("Create note ", 0.0, TextFormat::simple(FontId::proportional(14.0), p.text));

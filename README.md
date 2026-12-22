@@ -8,6 +8,43 @@ Your notes are plain `.md` files in a folder, and sync is just git. Runs on Wind
 
 KartaMD is based on [Scrap](https://github.com/plaintextlab/scrap) (`Copyright (c) 2026 Bita`) and retains the original [MIT License](LICENSE). The `android/` client and `core/` (`scrap-core`) are kept intact for future maintenance.
 
+## Why KartaMD — Native Performance
+
+Unlike Electron/WebView note apps (Obsidian, Logseq, Notion, etc.) that bundle a browser engine and Node.js runtime, KartaMD compiles to a single native binary with zero web runtime:
+
+- **Single 15.7 MiB native binary** (Rust + `egui`/Glow) — zero Chromium, zero Node.js, zero WebView, zero telemetry.
+- **0.0% idle CPU & 4 OS threads** — completely idle when you aren't typing.
+- **Plain `.md` files with atomic persistence** — same-dir temp write + `sync_all` + atomic replace, external-edit conflict detection, and zero proprietary DB lock-in (opens existing Obsidian vaults as-is).
+- **Native offline Mermaid** — fixed 2-worker pool, 250 ms edit debounce, byte-bounded LRU cache with `forget_image` eviction, and zero browser engine.
+- **Hardened Git sync & updater** — vault repo-root boundary check, `.gitignore` + atomic temp-file guards, mandatory SHA-256 checksum, HTTPS-only URL, and filename sanitization on updates.
+
+### Reproducible Benchmarks
+
+Measured on macOS 26.5.2, Apple M2 (8-core), 16 GiB RAM, `rustc 1.100.1`, `--release`. Synthetic vaults (links, images, YAML front matter, Mermaid diagrams) generated deterministically with seed `42`:
+
+| Metric | 100 notes | 1,000 notes | 10,000 notes | Gain vs Phase 0 |
+| --- | ---: | ---: | ---: | ---: |
+| Release binary size | 15.70 MiB | 15.70 MiB | 15.70 MiB | — |
+| Idle GUI RAM (macOS Glow) | 131.8 MiB | 133.6 MiB | 158.7 MiB | −30.0 MiB on 10k |
+| Idle CPU / OS threads | 0.0% (4 threads) | 0.0% (4 threads) | 0.0% (4 threads)* | — |
+| Incremental vault rescan | 1.01 ms | 3.92 ms | 39.18 ms | **12.7×** faster on 10k |
+| Tag listing (`all_tags()`) | 0.001 ms | 0.000 ms | 0.001 ms | **~16,000×** faster on 10k |
+| Tag search (`#mermaid`) | 0.034 ms | 0.51 ms | 4.20 ms | **5.2×** faster on 10k |
+| Full-text search (`zephyr_unique_42`) | 0.078 ms | 0.64 ms | 6.38 ms | << 100 ms |
+| Backlinks lookup | 0.024 ms | 0.19 ms | 2.17 ms | — |
+| Quality gate | 86 passing tests | `clippy -D warnings`: 0 warnings | — | +25 tests, clean Clippy |
+
+<sub>*0.0% CPU at idle (`@8s`); occasional 1.5% housekeeping tick observed on the 10k vault sample (`@14s`). Note: the ~132–134 MiB idle RSS floor on macOS is dominated by AppKit + OpenGL/Glow driver buffers—`vault-100` (0.17 MiB of notes) and `vault-1000` (1.40 MiB of notes) differ by only 1.8 MiB.</sub>
+
+Full methodology, phase-by-phase comparisons, and logs:
+[`docs/performance/RESULTS.md`](docs/performance/RESULTS.md) · [`docs/performance/BASELINE.md`](docs/performance/BASELINE.md) · [`docs/performance/PROGRESS.md`](docs/performance/PROGRESS.md) · [`scripts/gen-bench-vault.py`](scripts/gen-bench-vault.py)
+
+Reproduce the benchmark vaults locally:
+
+```sh
+python3 scripts/gen-bench-vault.py /tmp/kartamd-bench
+```
+
 ## Features
 
 - **Vault = any folder** of markdown files. Hidden folders (`.git`, `.obsidian`, …) are ignored, so an existing Obsidian vault opens as-is.
@@ -113,7 +150,8 @@ Releases will be published at [github.com/nayosx/kartamd/releases](https://githu
 | `core/` | `scrap-core`: vault, links, rename, move, trash, search, attachments (shared with Android) |
 | `src/` | Desktop app (egui), Mermaid renderer, syntax highlighter, tabs, and git sync |
 | `assets/fonts/` | Inter and JetBrains Mono (SIL Open Font License), embedded in the desktop app |
-| `scripts/` | Local install helper (`install-macos.sh`) |
+| `scripts/` | Local install helper (`install-macos.sh`) and reproducible benchmark vault generator (`gen-bench-vault.py`) |
+| `docs/performance/` | Baseline, phase-by-phase optimization log, and reproducible benchmark results |
 | `android/rust/` | JNI bridge exposing `scrap-core` to Kotlin (kept for future maintenance) |
 | `android/app/` | Android app (Kotlin, Jetpack Compose, Material 3) |
 

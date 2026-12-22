@@ -143,8 +143,22 @@ pub fn highlight(text: &str, visuals: &Visuals, size: f32, image_room: &dyn Fn(&
 }
 
 fn is_rule(t: &str) -> bool {
-    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.len() >= 3 && ['-', '*', '_'].iter().any(|&m| compact.chars().all(|c| c == m))
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in t.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match marker {
+            None if matches!(ch, '-' | '*' | '_') => {
+                marker = Some(ch);
+                count = 1;
+            }
+            Some(m) if ch == m => count += 1,
+            _ => return false,
+        }
+    }
+    count >= 3
 }
 
 fn list_prefix(t: &str) -> usize {
@@ -397,6 +411,7 @@ pub struct PreviewOptions<'a> {
     pub find_active: usize,
     pub find_jump: bool,
     pub jump_heading: Option<usize>,
+    pub editing_since: Option<std::time::Instant>,
 }
 
 /// Side effects and metadata produced by rendering the preview.
@@ -409,26 +424,249 @@ pub struct PreviewOutput {
     pub zoom_image: Option<(String, String)>,
 }
 
-/// Renders markdown; returns clicked links, code-copy events, and find match count.
-pub fn preview(ui: &mut Ui, src: &str, size: f32, images: &Images, preview_opts: PreviewOptions<'_>) -> PreviewOutput {
-    let md = wikilinks_to_md(src, LinkStyle::AngleBrackets);
-    let opts = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+/// Single-document cache for parsed Markdown preview blocks, syntax-highlighted code
+/// jobs, and resolved local image paths. Strictly bounded to the currently open note.
+#[derive(Default)]
+pub struct PreviewCache {
+    note_rel: String,
+    source: String,
+    blocks: Vec<PreviewBlock>,
+    code_jobs_key: Option<(theme::ThemeName, bool, u32)>,
+    code_jobs: Vec<Option<LayoutJob>>,
+    vault_gen: Option<u64>,
+    image_paths: std::collections::HashMap<String, Option<(std::path::PathBuf, String, String)>>,
+}
+
+impl PreviewCache {
+    pub fn clear(&mut self) {
+        self.note_rel.clear();
+        self.source.clear();
+        self.blocks.clear();
+        self.code_jobs_key = None;
+        self.code_jobs.clear();
+        self.vault_gen = None;
+        self.image_paths.clear();
+    }
+
+    fn ensure_parsed(&mut self, note_rel: &str, src: &str) -> bool {
+        if self.note_rel == note_rel && self.source == src {
+            return false;
+        }
+        self.note_rel = note_rel.to_string();
+        self.source = src.to_string();
+        self.blocks = parse_preview_blocks(src);
+        self.code_jobs_key = None;
+        self.code_jobs.clear();
+        self.image_paths.clear();
+        self.vault_gen = None;
+        true
+    }
+}
+
+/// Renders markdown using `cache` so unchanged documents skip reparsing and code
+/// re-highlighting across frames.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_cached(
+    ui: &mut Ui,
+    cache: &mut PreviewCache,
+    src: &str,
+    size: f32,
+    images: &Images,
+    vault_gen: u64,
+    preview_opts: PreviewOptions<'_>,
+) -> PreviewOutput {
+    cache.ensure_parsed(images.note_rel, src);
+    let c = colors(ui.visuals());
+    let dark = ui.visuals().dark_mode;
+    let code_key = (theme::current(), dark, size.to_bits());
+    if cache.code_jobs_key != Some(code_key) {
+        cache.code_jobs_key = Some(code_key);
+        cache.code_jobs = vec![None; cache.blocks.len()];
+    }
+    if cache.vault_gen != Some(vault_gen) {
+        cache.vault_gen = Some(vault_gen);
+        cache.image_paths.clear();
+    }
+
     ui.spacing_mut().item_spacing.y = 4.0;
-    let mut r = Renderer::new(size, colors(ui.visuals()), preview_opts);
-    for event in Parser::new_ext(&md, opts) {
-        r.event(ui, event, images);
+    let mut out = PreviewOutput::default();
+    let mut find_count = 0usize;
+    let font = FontId::monospace(size * 0.86);
+
+    for (bi, block) in cache.blocks.iter().enumerate() {
+        match block {
+            PreviewBlock::SpacePx(px) => ui.add_space(*px),
+            PreviewBlock::SpaceScale(s) => ui.add_space(size * *s),
+            PreviewBlock::HLine => {
+                let r = ui.available_rect_before_wrap();
+                ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, c.border));
+            }
+            PreviewBlock::Rich { spans, bullet, heading, heading_idx, quote, list_depth } => {
+                let list_indent = *list_depth as f32 * 22.0;
+                let indent = list_indent + *quote as f32 * 16.0;
+                let text_size = heading.map_or(size, |h| size * HEADING_SCALE[h - 1]);
+                let is_heading = heading.is_some();
+                let mut clicked = None;
+                let resp = ui.horizontal(|ui| {
+                    ui.add_space(indent);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.spacing_mut().item_spacing.y = text_size * 0.3;
+                        if let Some(b) = bullet.as_deref().filter(|b| !b.is_empty()) {
+                            ui.label(RichText::new(b).size(text_size).color(c.orange));
+                        }
+                        for span in spans {
+                            if let Some(url) = span_ui(
+                                ui,
+                                span,
+                                text_size,
+                                is_heading,
+                                *quote > 0,
+                                &c,
+                                preview_opts.find_query,
+                                preview_opts.find_active,
+                                preview_opts.find_jump,
+                                &mut find_count,
+                            ) {
+                                clicked = Some(url);
+                            }
+                        }
+                    });
+                });
+                let rect = resp.response.rect;
+                for q in 0..*quote {
+                    let x = rect.left() + list_indent + q as f32 * 16.0 + 3.0;
+                    ui.painter().vline(x, rect.y_range(), Stroke::new(3.0, c.gray.gamma_multiply(0.6)));
+                }
+                if clicked.is_some() {
+                    out.clicked = clicked;
+                }
+                if is_heading && preview_opts.jump_heading == Some(*heading_idx) {
+                    ui.scroll_to_rect(rect, Some(Align::TOP));
+                }
+            }
+            PreviewBlock::Code { lang, code, block_idx } => {
+                if preview_opts.render_mermaid && lang.eq_ignore_ascii_case("mermaid") {
+                    render_mermaid_block(ui, code, images.note_rel, *block_idx, size, &c, &preview_opts, &mut out);
+                } else {
+                    if cache.code_jobs.get(bi).is_none_or(Option::is_none) {
+                        let job = crate::syntax::highlight_code(code, lang, font.clone(), &c);
+                        if bi < cache.code_jobs.len() {
+                            cache.code_jobs[bi] = Some(job);
+                        }
+                    }
+                    let base_job = cache.code_jobs[bi].as_ref().unwrap();
+                    render_code_block(ui, lang, code, base_job, *block_idx, size, &c, &preview_opts, &mut find_count, &mut out);
+                }
+            }
+            PreviewBlock::Table { rows, table_idx } => {
+                let mut clicked = None;
+                egui::Frame::new()
+                    .stroke(Stroke::new(1.0, c.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("md_table_scroll", *table_idx))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                egui::Grid::new(("md_table", *table_idx))
+                                    .striped(true)
+                                    .spacing([24.0, 8.0])
+                                    .show(ui, |ui| {
+                                        for (r, row) in rows.iter().enumerate() {
+                                            for cell in row {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                                    for span in cell {
+                                                        if let Some(url) = span_ui(
+                                                            ui,
+                                                            span,
+                                                            size * 0.95,
+                                                            r == 0,
+                                                            false,
+                                                            &c,
+                                                            preview_opts.find_query,
+                                                            preview_opts.find_active,
+                                                            preview_opts.find_jump,
+                                                            &mut find_count,
+                                                        ) {
+                                                            clicked = Some(url);
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    });
+                if clicked.is_some() {
+                    out.clicked = clicked;
+                }
+                ui.add_space(size * 0.7);
+            }
+            PreviewBlock::Image { url } => {
+                if crate::youtube::video_id(url).is_some() {
+                    render_video(ui, url, None, size, &c, &mut out);
+                    continue;
+                }
+                let resolved = cache.image_paths.entry(url.clone()).or_insert_with(|| {
+                    let path = scrap_core::attachments::resolve(images.note_rel, url).map(|rel| images.root.join(rel))?;
+                    if !path.exists() {
+                        return None;
+                    }
+                    let uri = crate::attach::file_uri(&path);
+                    let title = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Image".into());
+                    Some((path, uri, title))
+                });
+                match resolved {
+                    Some((_, uri, title)) => {
+                        ui.add_space(4.0);
+                        let width = ui.available_width();
+                        let resp = ui.add(
+                            egui::Image::new(uri.clone())
+                                .fit_to_original_size(1.0)
+                                .max_width(width)
+                                .corner_radius(CornerRadius::same(10))
+                                .show_loading_spinner(true)
+                                .sense(Sense::click()),
+                        );
+                        if resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Click to expand")
+                            .clicked()
+                        {
+                            out.zoom_image = Some((title.clone(), uri.clone()));
+                        }
+                        ui.add_space(size * 0.6);
+                    }
+                    None => {
+                        let label = format!("{}  {}", icon::IMAGE, url.rsplit('/').next().unwrap_or(url));
+                        let resp = ui.link(RichText::new(label).size(size * 0.9));
+                        if resp.on_hover_text(url).clicked() && url.contains("://") {
+                            out.clicked = Some(url.clone());
+                        }
+                    }
+                }
+            }
+            PreviewBlock::Video { url, title } => {
+                render_video(ui, url, title.as_deref(), size, &c, &mut out);
+            }
+        }
     }
-    r.flush(ui);
-    PreviewOutput {
-        clicked: r.clicked,
-        copied_code: r.copied_code,
-        find_count: r.find_count,
-        zoom_mermaid: r.zoom_mermaid,
-        zoom_image: r.zoom_image,
-    }
+    out.find_count = find_count;
+    out
+}
+
+/// Renders markdown without reusing a persistent cache.
+#[allow(dead_code)]
+pub fn preview(ui: &mut Ui, src: &str, size: f32, images: &Images, preview_opts: PreviewOptions<'_>) -> PreviewOutput {
+    let mut cache = PreviewCache::default();
+    preview_cached(ui, &mut cache, src, size, images, 0, preview_opts)
 }
 
 #[derive(Clone, Default)]
@@ -438,14 +676,49 @@ struct SpanStyle {
     strike: bool,
     code: bool,
     link: Option<String>,
-    color: Option<Color32>,
+    /// Semantic colour string from `<span style="color: ...">` resolved against the active palette at render time.
+    color_name: Option<String>,
     /// A checklist box: its index among the note's checklist items, to tick it on click.
     task: Option<usize>,
+    /// Checklist item is done (muted colour).
+    task_done: bool,
 }
 
+#[derive(Clone)]
 struct Span {
     text: String,
     style: SpanStyle,
+}
+
+#[derive(Clone)]
+enum PreviewBlock {
+    SpacePx(f32),
+    SpaceScale(f32),
+    HLine,
+    Rich {
+        spans: Vec<Span>,
+        bullet: Option<String>,
+        heading: Option<usize>,
+        heading_idx: usize,
+        quote: usize,
+        list_depth: usize,
+    },
+    Code {
+        lang: String,
+        code: String,
+        block_idx: usize,
+    },
+    Table {
+        rows: Vec<Vec<Vec<Span>>>,
+        table_idx: usize,
+    },
+    Image {
+        url: String,
+    },
+    Video {
+        url: String,
+        title: Option<String>,
+    },
 }
 
 enum Open {
@@ -468,14 +741,13 @@ enum Open {
 }
 
 #[derive(Default)]
-struct Table {
+struct TableData {
     rows: Vec<Vec<Vec<Span>>>,
     row: Vec<Vec<Span>>,
 }
 
-struct Renderer {
-    size: f32,
-    c: Palette,
+struct BlockBuilder {
+    blocks: Vec<PreviewBlock>,
     spans: Vec<Span>,
     style: SpanStyle,
     stack: Vec<Open>,
@@ -484,33 +756,19 @@ struct Renderer {
     bullet: Option<String>,
     heading: Option<usize>,
     heading_count: usize,
-    jump_heading: Option<usize>,
     code: Option<(String, String)>,
     code_blocks: usize,
-    table: Option<Table>,
+    table: Option<TableData>,
     skip: usize,
     tables: usize,
-    clicked: Option<String>,
-    copied_code: bool,
-    word_wrap: bool,
-    render_mermaid: bool,
-    zoom_mermaid: Option<(String, std::sync::Arc<[u8]>)>,
-    zoom_image: Option<(String, String)>,
-    find_query: String,
-    find_active: usize,
-    find_jump: bool,
-    find_count: usize,
-    /// For each open `<span>`: the text colour to restore when it closes.
-    spans_open: Vec<Option<Color32>>,
-    /// Checklist items seen so far.
+    spans_open: Vec<Option<String>>,
     tasks: usize,
 }
 
-impl Renderer {
-    fn new(size: f32, c: Palette, opts: PreviewOptions<'_>) -> Self {
-        Renderer {
-            size,
-            c,
+impl BlockBuilder {
+    fn new() -> Self {
+        BlockBuilder {
+            blocks: Vec::new(),
             spans: Vec::new(),
             style: SpanStyle::default(),
             stack: Vec::new(),
@@ -519,41 +777,29 @@ impl Renderer {
             bullet: None,
             heading: None,
             heading_count: 0,
-            jump_heading: opts.jump_heading,
             code: None,
             code_blocks: 0,
             table: None,
             skip: 0,
             tables: 0,
-            clicked: None,
-            copied_code: false,
-            word_wrap: opts.word_wrap,
-            render_mermaid: opts.render_mermaid,
-            zoom_mermaid: None,
-            zoom_image: None,
-            find_query: opts.find_query.to_string(),
-            find_active: opts.find_active,
-            find_jump: opts.find_jump,
-            find_count: 0,
             spans_open: Vec::new(),
             tasks: 0,
         }
     }
 
-    /// Applies a `<span>` or `</span>` tag; false if `html` is something else.
     fn span_html(&mut self, html: &str) -> bool {
         let html = html.trim();
         if html.eq_ignore_ascii_case(scrap_core::colors::CLOSE) {
             if let Some(previous) = self.spans_open.pop() {
-                self.style.color = previous;
+                self.style.color_name = previous;
             }
             return true;
         }
         match scrap_core::colors::span_tag(html) {
             Some((len, color)) if len == html.len() => {
-                self.spans_open.push(self.style.color);
-                if let Some(color) = color.and_then(|v| self.c.text_color(v)) {
-                    self.style.color = Some(color);
+                self.spans_open.push(self.style.color_name.clone());
+                if let Some(color) = color {
+                    self.style.color_name = Some(color.to_string());
                 }
                 true
             }
@@ -568,10 +814,29 @@ impl Renderer {
         self.spans.push(Span { text: text.to_string(), style: self.style.clone() });
     }
 
-    fn event(&mut self, ui: &mut Ui, event: Event, images: &Images) {
+    fn flush(&mut self) {
+        if self.table.is_some() {
+            return;
+        }
+        let bullet = self.bullet.take();
+        if self.spans.is_empty() && bullet.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        let spans = std::mem::take(&mut self.spans);
+        self.blocks.push(PreviewBlock::Rich {
+            spans,
+            bullet,
+            heading: self.heading,
+            heading_idx: self.heading_count,
+            quote: self.quote,
+            list_depth: self.lists.len().saturating_sub(1),
+        });
+    }
+
+    fn event(&mut self, event: Event) {
         match event {
-            Event::Start(tag) => self.start(ui, tag),
-            Event::End(_) => self.end(ui, images),
+            Event::Start(tag) => self.start(tag),
+            Event::End(_) => self.end(),
             Event::Text(t) => match &mut self.code {
                 Some((_, code)) => code.push_str(&t),
                 None => self.push(&t),
@@ -590,25 +855,23 @@ impl Renderer {
             Event::SoftBreak => self.push(" "),
             Event::HardBreak => self.push("\n"),
             Event::Rule => {
-                self.flush(ui);
-                ui.add_space(self.size * 0.4);
-                let r = ui.available_rect_before_wrap();
-                ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, self.c.border));
-                ui.add_space(self.size * 0.6);
+                self.flush();
+                self.blocks.push(PreviewBlock::SpaceScale(0.4));
+                self.blocks.push(PreviewBlock::HLine);
+                self.blocks.push(PreviewBlock::SpaceScale(0.6));
             }
             Event::TaskListMarker(done) => {
                 if self.skip == 0 {
-                    // The checkbox replaces a bullet; a numbered checklist keeps its numbers.
                     if !self.bullet.as_deref().is_some_and(|b| b.starts_with(|c: char| c.is_ascii_digit())) {
                         self.bullet = Some(String::new());
                     }
-                    let (glyph, color) = if done { (icon::CHECK_SQUARE, self.c.accent) } else { (icon::SQUARE, self.c.faint) };
-                    let style = SpanStyle { color: Some(color), task: Some(self.tasks), ..SpanStyle::default() };
+                    let glyph = if done { icon::CHECK_SQUARE } else { icon::SQUARE };
+                    let style = SpanStyle { task: Some(self.tasks), task_done: done, ..SpanStyle::default() };
                     self.tasks += 1;
                     self.spans.push(Span { text: format!("{glyph}  "), style });
                     if done {
                         self.style.strike = true;
-                        self.style.color = Some(self.c.muted);
+                        self.style.task_done = true;
                     }
                 }
             }
@@ -617,11 +880,11 @@ impl Renderer {
         }
     }
 
-    fn start(&mut self, ui: &mut Ui, tag: Tag) {
+    fn start(&mut self, tag: Tag) {
         let open = match tag {
             Tag::Paragraph => Open::Para,
             Tag::Heading { level, .. } => {
-                self.flush(ui);
+                self.flush();
                 let level = match level {
                     HeadingLevel::H1 => 1,
                     HeadingLevel::H2 => 2,
@@ -631,16 +894,16 @@ impl Renderer {
                     HeadingLevel::H6 => 6,
                 };
                 self.heading = Some(level);
-                ui.add_space(self.size * if level <= 2 { 0.9 } else { 0.6 });
+                self.blocks.push(PreviewBlock::SpaceScale(if level <= 2 { 0.9 } else { 0.6 }));
                 Open::Heading(level)
             }
             Tag::BlockQuote(..) => {
-                self.flush(ui);
+                self.flush();
                 self.quote += 1;
                 Open::Quote
             }
             Tag::CodeBlock(kind) => {
-                self.flush(ui);
+                self.flush();
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
                     CodeBlockKind::Indented => String::new(),
@@ -649,12 +912,12 @@ impl Renderer {
                 Open::Code
             }
             Tag::List(start) => {
-                self.flush(ui);
+                self.flush();
                 self.lists.push(start);
                 Open::List
             }
             Tag::Item => {
-                self.flush(ui);
+                self.flush();
                 self.bullet = Some(match self.lists.last_mut() {
                     Some(Some(n)) => {
                         let b = format!("{n}.  ");
@@ -682,14 +945,13 @@ impl Renderer {
                 Open::Link
             }
             Tag::Image { dest_url, .. } => {
-                // Images are drawn as blocks of their own; their alt text is skipped.
-                self.flush(ui);
+                self.flush();
                 self.skip += 1;
                 Open::Image(dest_url.to_string())
             }
             Tag::Table(_) => {
-                self.flush(ui);
-                self.table = Some(Table::default());
+                self.flush();
+                self.table = Some(TableData::default());
                 Open::Table
             }
             Tag::TableHead | Tag::TableRow => Open::Row,
@@ -706,53 +968,53 @@ impl Renderer {
         self.stack.push(open);
     }
 
-    fn end(&mut self, ui: &mut Ui, images: &Images) {
+    fn end(&mut self) {
         match self.stack.pop() {
             Some(Open::Para) => {
                 if let Some((url, title)) = self.video_paragraph() {
                     self.spans.clear();
-                    self.video(ui, &url, title.as_deref());
+                    self.blocks.push(PreviewBlock::Video { url, title });
                     return;
                 }
-                self.flush(ui);
-                ui.add_space(if self.lists.is_empty() { self.size * 0.7 } else { 2.0 });
+                self.flush();
+                if self.lists.is_empty() {
+                    self.blocks.push(PreviewBlock::SpaceScale(0.7));
+                } else {
+                    self.blocks.push(PreviewBlock::SpacePx(2.0));
+                }
             }
             Some(Open::Heading(level)) => {
-                let should_scroll = self.jump_heading == Some(self.heading_count);
-                let rect = self.flush(ui);
-                if should_scroll {
-                    if let Some(rect) = rect {
-                        ui.scroll_to_rect(rect, Some(Align::TOP));
-                    }
-                }
+                self.flush();
                 self.heading_count += 1;
                 self.heading = None;
                 if level <= 2 {
-                    ui.add_space(4.0);
-                    let r = ui.available_rect_before_wrap();
-                    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, self.c.border));
+                    self.blocks.push(PreviewBlock::SpacePx(4.0));
+                    self.blocks.push(PreviewBlock::HLine);
                 }
-                ui.add_space(self.size * 0.45);
+                self.blocks.push(PreviewBlock::SpaceScale(0.45));
             }
             Some(Open::Quote) => {
-                self.flush(ui);
+                self.flush();
                 self.quote = self.quote.saturating_sub(1);
             }
             Some(Open::List) => {
-                self.flush(ui);
+                self.flush();
                 self.lists.pop();
                 if self.lists.is_empty() {
-                    ui.add_space(self.size * 0.6);
+                    self.blocks.push(PreviewBlock::SpaceScale(0.6));
                 }
             }
             Some(Open::Item) => {
-                self.flush(ui);
+                self.flush();
                 self.style.strike = false;
-                self.style.color = None;
+                self.style.task_done = false;
+                self.style.color_name = None;
             }
             Some(Open::Code) => {
+                self.code_blocks += 1;
                 let (lang, code) = self.code.take().unwrap_or_default();
-                self.code_block(ui, &lang, &code);
+                let trimmed = code.trim_end_matches('\n').to_string();
+                self.blocks.push(PreviewBlock::Code { lang, code: trimmed, block_idx: self.code_blocks });
             }
             Some(Open::Emph) => self.style.emph = false,
             Some(Open::Strong) => self.style.strong = false,
@@ -760,7 +1022,7 @@ impl Renderer {
             Some(Open::Link) => self.style.link = None,
             Some(Open::Image(url)) => {
                 self.skip = self.skip.saturating_sub(1);
-                self.image(ui, &url, images);
+                self.blocks.push(PreviewBlock::Image { url });
             }
             Some(Open::Cell) => {
                 let cell = std::mem::take(&mut self.spans);
@@ -776,7 +1038,8 @@ impl Renderer {
             }
             Some(Open::Table) => {
                 if let Some(t) = self.table.take() {
-                    self.table_ui(ui, t);
+                    self.tables += 1;
+                    self.blocks.push(PreviewBlock::Table { rows: t.rows, table_idx: self.tables });
                 }
             }
             Some(Open::Skip) => self.skip = self.skip.saturating_sub(1),
@@ -784,8 +1047,6 @@ impl Renderer {
         }
     }
 
-    /// The YouTube link a paragraph consists of, if that's all it is, and its title (the
-    /// link text, when that isn't just the url).
     fn video_paragraph(&self) -> Option<(String, Option<String>)> {
         if self.table.is_some() || self.bullet.is_some() || self.spans.is_empty() {
             return None;
@@ -804,359 +1065,252 @@ impl Renderer {
         let title = (!text.is_empty() && text != url).then(|| text.to_string());
         Some((url, title))
     }
+}
 
-    fn video(&mut self, ui: &mut Ui, url: &str, title: Option<&str>) {
-        let Some(id) = crate::youtube::video_id(url) else { return };
-        ui.add_space(4.0);
-        if crate::youtube::card(ui, url, id) {
-            self.clicked = Some(url.to_string());
-        }
-        if let Some(title) = title {
-            ui.add_space(2.0);
-            ui.label(RichText::new(title).size(self.size * 0.9).color(self.c.muted));
-        }
-        ui.add_space(self.size * 0.7);
+fn parse_preview_blocks(src: &str) -> Vec<PreviewBlock> {
+    let md = wikilinks_to_md(src, LinkStyle::AngleBrackets);
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut builder = BlockBuilder::new();
+    for event in Parser::new_ext(&md, opts) {
+        builder.event(event);
     }
+    builder.flush();
+    builder.blocks
+}
 
-    fn image(&mut self, ui: &mut Ui, url: &str, images: &Images) {
-        if crate::youtube::video_id(url).is_some() {
-            self.video(ui, url, None);
-            return;
-        }
-        let local = scrap_core::attachments::resolve(images.note_rel, url).map(|rel| images.root.join(rel));
-        match local {
-            Some(path) if path.exists() => {
-                ui.add_space(4.0);
-                let uri = crate::attach::file_uri(&path);
-                let width = ui.available_width();
-                let resp = ui.add(
-                    egui::Image::new(uri.clone())
-                        .fit_to_original_size(1.0)
-                        .max_width(width)
-                        .corner_radius(CornerRadius::same(10))
-                        .show_loading_spinner(true)
-                        .sense(Sense::click()),
-                );
-                if resp
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Click to expand")
-                    .clicked()
-                {
-                    let title = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "Image".into());
-                    self.zoom_image = Some((title, uri));
-                }
-                ui.add_space(self.size * 0.6);
-            }
-            _ => {
-                // Web images and missing files: show a link instead.
-                let label = format!("{}  {}", icon::IMAGE, url.rsplit('/').next().unwrap_or(url));
-                let resp = ui.link(RichText::new(label).size(self.size * 0.9));
-                if resp.on_hover_text(url).clicked() && url.contains("://") {
-                    self.clicked = Some(url.to_string());
-                }
-            }
-        }
+fn render_video(ui: &mut Ui, url: &str, title: Option<&str>, size: f32, c: &Palette, out: &mut PreviewOutput) {
+    let Some(id) = crate::youtube::video_id(url) else { return };
+    ui.add_space(4.0);
+    if crate::youtube::card(ui, url, id) {
+        out.clicked = Some(url.to_string());
     }
-
-    /// Lays out the pending inline spans as one wrapped block.
-    fn flush(&mut self, ui: &mut Ui) -> Option<egui::Rect> {
-        if self.table.is_some() {
-            return None;
-        }
-        let bullet = self.bullet.take();
-        if self.spans.is_empty() && bullet.as_deref().is_none_or(str::is_empty) {
-            return None;
-        }
-        let spans = std::mem::take(&mut self.spans);
-        let list_indent = self.lists.len().saturating_sub(1) as f32 * 22.0;
-        let indent = list_indent + self.quote as f32 * 16.0;
-        let size = self.heading.map_or(self.size, |h| self.size * HEADING_SCALE[h - 1]);
-        let heading = self.heading.is_some();
-        let quote = self.quote;
-        let c = self.c;
-        let mut clicked = None;
-
-        let resp = ui.horizontal(|ui| {
-            ui.add_space(indent);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.spacing_mut().item_spacing.y = size * 0.3;
-                if let Some(b) = bullet.as_deref().filter(|b| !b.is_empty()) {
-                    ui.label(RichText::new(b).size(size).color(c.orange));
-                }
-                for span in &spans {
-                    if let Some(url) = span_ui(
-                        ui,
-                        span,
-                        size,
-                        heading,
-                        quote > 0,
-                        &c,
-                        &self.find_query,
-                        self.find_active,
-                        self.find_jump,
-                        &mut self.find_count,
-                    ) {
-                        clicked = Some(url);
-                    }
-                }
-            });
-        });
-
-        let rect = resp.response.rect;
-        for q in 0..quote {
-            let x = rect.left() + list_indent + q as f32 * 16.0 + 3.0;
-            ui.painter().vline(x, rect.y_range(), Stroke::new(3.0, c.gray.gamma_multiply(0.6)));
-        }
-        if clicked.is_some() {
-            self.clicked = clicked;
-        }
-        Some(rect)
+    if let Some(title) = title {
+        ui.add_space(2.0);
+        ui.label(RichText::new(title).size(size * 0.9).color(c.muted));
     }
+    ui.add_space(size * 0.7);
+}
 
-    fn code_block(&mut self, ui: &mut Ui, lang: &str, code: &str) {
-        self.code_blocks += 1;
-        let trimmed = code.trim_end_matches('\n');
-        if self.render_mermaid && lang.eq_ignore_ascii_case("mermaid") {
-            self.mermaid_block(ui, trimmed);
-            return;
-        }
-        let c = self.c;
-        let font = FontId::monospace(self.size * 0.86);
-        let matches = crate::app::find_matches(trimmed, &self.find_query);
-        let block_start = self.find_count;
-        let active_in_block = if self.find_jump && self.find_active >= block_start && self.find_active < block_start + matches.len() {
-            Some(self.find_active - block_start)
+#[allow(clippy::too_many_arguments)]
+fn render_code_block(
+    ui: &mut Ui,
+    lang: &str,
+    trimmed: &str,
+    base_job: &LayoutJob,
+    block_idx: usize,
+    size: f32,
+    c: &Palette,
+    opts: &PreviewOptions<'_>,
+    find_count: &mut usize,
+    out: &mut PreviewOutput,
+) {
+    let matches = if opts.find_query.is_empty() {
+        Vec::new()
+    } else {
+        crate::app::find_matches(trimmed, opts.find_query)
+    };
+    let block_start = *find_count;
+    let active_in_block =
+        opts.find_jump && opts.find_active >= block_start && opts.find_active < block_start + matches.len();
+    let mut job = base_job.clone();
+    if !matches.is_empty() {
+        let local_active = if opts.find_active >= block_start {
+            opts.find_active - block_start
         } else {
-            None
+            usize::MAX
         };
-        let mut job = crate::syntax::highlight_code(trimmed, lang, font, &c);
-        if !matches.is_empty() {
-            let local_active = if self.find_active >= block_start { self.find_active - block_start } else { usize::MAX };
-            highlight_matches(&mut job, &matches, local_active, ui.visuals());
-        }
-        self.find_count += matches.len();
+        highlight_matches(&mut job, &matches, local_active, ui.visuals());
+    }
+    *find_count += matches.len();
 
-        let resp = egui::Frame::new()
-            .fill(c.code_bg)
-            .stroke(Stroke::new(1.0, c.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if !lang.is_empty() {
-                        ui.label(RichText::new(lang).family(FontFamily::Monospace).size(11.5).color(c.muted));
+    let resp = egui::Frame::new()
+        .fill(c.code_bg)
+        .stroke(Stroke::new(1.0, c.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if !lang.is_empty() {
+                    ui.label(RichText::new(lang).family(FontFamily::Monospace).size(11.5).color(c.muted));
+                }
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    let copy_text = format!("{} Copy", icon::COPY);
+                    let copy_font = FontId::proportional(11.5);
+                    let g = ui.painter().layout_no_wrap(copy_text.clone(), copy_font.clone(), c.muted);
+                    let btn_size = egui::vec2(g.size().x + 14.0, 22.0);
+                    let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), c.hover);
+                        }
+                        let fg = if resp.hovered() { c.text } else { c.muted };
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, copy_text, copy_font, fg);
                     }
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        let copy_text = format!("{} Copy", icon::COPY);
-                        let copy_font = FontId::proportional(11.5);
-                        let g = ui.painter().layout_no_wrap(copy_text.clone(), copy_font.clone(), c.muted);
-                        let btn_size = egui::vec2(g.size().x + 14.0, 22.0);
-                        let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            if resp.hovered() {
-                                ui.painter().rect_filled(rect, CornerRadius::same(6), c.hover);
-                            }
-                            let fg = if resp.hovered() { c.text } else { c.muted };
-                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, copy_text, copy_font, fg);
-                        }
-                        if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Copy code").clicked() {
-                            ui.ctx().copy_text(trimmed.to_string());
-                            self.copied_code = true;
-                        }
-                    });
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Copy code").clicked() {
+                        ui.ctx().copy_text(trimmed.to_string());
+                        out.copied_code = true;
+                    }
                 });
-                ui.add_space(4.0);
-                if self.word_wrap {
+            });
+            ui.add_space(4.0);
+            if opts.word_wrap {
+                job.wrap.max_width = ui.available_width().max(1.0);
+                ui.add(egui::Label::new(job).wrap());
+            } else {
+                job.wrap.max_width = f32::INFINITY;
+                egui::ScrollArea::horizontal().id_salt(("code_block", block_idx)).show(ui, |ui| {
+                    ui.add(egui::Label::new(job).extend());
+                });
+            }
+        });
+    if active_in_block {
+        resp.response.scroll_to_me(Some(Align::Center));
+    }
+    ui.add_space(size * 0.7);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mermaid_block(
+    ui: &mut Ui,
+    source: &str,
+    note_rel: &str,
+    block_idx: usize,
+    size: f32,
+    c: &Palette,
+    opts: &PreviewOptions<'_>,
+    out: &mut PreviewOutput,
+) {
+    let id = egui::Id::new(("mermaid_show_code", block_idx));
+    let mut show_code: bool = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(false);
+    let visible = ui.is_rect_visible(ui.available_rect_before_wrap());
+    let state = if show_code {
+        None
+    } else {
+        Some(crate::mermaid::render_cached(
+            ui.ctx(),
+            crate::mermaid::RenderRequest {
+                note_rel,
+                block_idx,
+                source,
+                palette: c,
+                dark: ui.visuals().dark_mode,
+                editing_since: opts.editing_since,
+                visible,
+            },
+        ))
+    };
+    let ready = match &state {
+        Some(crate::mermaid::DiagramState::Ready { uri, bytes }) => Some((uri.clone(), bytes.clone())),
+        _ => None,
+    };
+
+    let mini_btn = |ui: &mut Ui, text: String, tip: &str| {
+        let font = FontId::proportional(11.5);
+        let g = ui.painter().layout_no_wrap(text.clone(), font.clone(), c.muted);
+        let btn_size = egui::vec2(g.size().x + 14.0, 22.0);
+        let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
+        if ui.is_rect_visible(rect) {
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(6), c.hover);
+            }
+            let fg = if resp.hovered() { c.text } else { c.muted };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+        }
+        resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)
+    };
+
+    egui::Frame::new()
+        .fill(c.code_bg)
+        .stroke(Stroke::new(1.0, c.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("mermaid").family(FontFamily::Monospace).size(11.5).color(c.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if mini_btn(ui, format!("{} Copy", icon::COPY), "Copy Mermaid source").clicked() {
+                        ui.ctx().copy_text(source.to_string());
+                        out.copied_code = true;
+                    }
+                    let (toggle_glyph, toggle_label, toggle_tip) = if show_code {
+                        (icon::BOOK_OPEN, "Diagram", "Show rendered diagram")
+                    } else {
+                        (icon::CODE, "Code", "Show Mermaid source")
+                    };
+                    if mini_btn(ui, format!("{toggle_glyph} {toggle_label}"), toggle_tip).clicked() {
+                        show_code = !show_code;
+                        ui.ctx().data_mut(|d| d.insert_temp(id, show_code));
+                    }
+                    if let Some((uri, bytes)) = &ready {
+                        if mini_btn(ui, format!("{} Expand", icon::ARROW_SQUARE_OUT), "Open larger view").clicked() {
+                            out.zoom_mermaid = Some((uri.clone(), bytes.clone()));
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if show_code {
+                let font = FontId::monospace(size * 0.86);
+                let mut job = LayoutJob::single_section(source.to_string(), TextFormat::simple(font, c.text));
+                if opts.word_wrap {
                     job.wrap.max_width = ui.available_width().max(1.0);
                     ui.add(egui::Label::new(job).wrap());
                 } else {
                     job.wrap.max_width = f32::INFINITY;
-                    egui::ScrollArea::horizontal().id_salt(("code_block", self.code_blocks)).show(ui, |ui| {
+                    egui::ScrollArea::horizontal().id_salt(("mermaid_code", block_idx)).show(ui, |ui| {
                         ui.add(egui::Label::new(job).extend());
                     });
                 }
-            });
-        if active_in_block.is_some() {
-            resp.response.scroll_to_me(Some(Align::Center));
-        }
-        ui.add_space(self.size * 0.7);
-    }
-
-    fn mermaid_block(&mut self, ui: &mut Ui, source: &str) {
-        let c = self.c;
-        let id = egui::Id::new(("mermaid_show_code", self.code_blocks));
-        let mut show_code: bool = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(false);
-        let state = if show_code {
-            None
-        } else {
-            Some(crate::mermaid::render_cached(ui.ctx(), source, &c, ui.visuals().dark_mode))
-        };
-        let ready = match &state {
-            Some(crate::mermaid::DiagramState::Ready { uri, bytes }) => Some((uri.clone(), bytes.clone())),
-            _ => None,
-        };
-
-        let mini_btn = |ui: &mut Ui, text: String, tip: &str| {
-            let font = FontId::proportional(11.5);
-            let g = ui.painter().layout_no_wrap(text.clone(), font.clone(), c.muted);
-            let btn_size = egui::vec2(g.size().x + 14.0, 22.0);
-            let (rect, resp) = ui.allocate_exact_size(btn_size, Sense::click());
-            if ui.is_rect_visible(rect) {
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(6), c.hover);
-                }
-                let fg = if resp.hovered() { c.text } else { c.muted };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+                return;
             }
-            resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)
-        };
 
-        egui::Frame::new()
-            .fill(c.code_bg)
-            .stroke(Stroke::new(1.0, c.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("mermaid").family(FontFamily::Monospace).size(11.5).color(c.muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if mini_btn(ui, format!("{} Copy", icon::COPY), "Copy Mermaid source").clicked() {
-                            ui.ctx().copy_text(source.to_string());
-                            self.copied_code = true;
-                        }
-                        let (toggle_glyph, toggle_label, toggle_tip) = if show_code {
-                            (icon::BOOK_OPEN, "Diagram", "Show rendered diagram")
-                        } else {
-                            (icon::CODE, "Code", "Show Mermaid source")
-                        };
-                        if mini_btn(ui, format!("{toggle_glyph} {toggle_label}"), toggle_tip).clicked() {
-                            show_code = !show_code;
-                            ui.ctx().data_mut(|d| d.insert_temp(id, show_code));
-                        }
-                        if let Some((uri, bytes)) = &ready {
-                            if mini_btn(ui, format!("{} Expand", icon::ARROW_SQUARE_OUT), "Open larger view").clicked() {
-                                self.zoom_mermaid = Some((uri.clone(), bytes.clone()));
-                            }
-                        }
+            match state {
+                Some(crate::mermaid::DiagramState::Loading) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Rendering diagram…").size(12.5).color(c.muted));
                     });
-                });
-                ui.add_space(6.0);
-
-                if show_code {
-                    let font = FontId::monospace(self.size * 0.86);
-                    let mut job = LayoutJob::single_section(source.to_string(), TextFormat::simple(font, c.text));
-                    if self.word_wrap {
-                        job.wrap.max_width = ui.available_width().max(1.0);
-                        ui.add(egui::Label::new(job).wrap());
+                }
+                Some(crate::mermaid::DiagramState::Ready { uri, bytes }) => {
+                    let max_w = ui.available_width().max(1.0);
+                    let resp = ui.add(
+                        egui::Image::from_bytes(uri.clone(), bytes.clone())
+                            .fit_to_original_size(1.0)
+                            .max_width(max_w)
+                            .corner_radius(CornerRadius::same(6))
+                            .sense(Sense::click()),
+                    );
+                    if resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Click to expand")
+                        .clicked()
+                    {
+                        out.zoom_mermaid = Some((uri, bytes));
+                    }
+                }
+                Some(crate::mermaid::DiagramState::Failed(err)) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{}  {err}", icon::WARNING_CIRCLE)).size(12.0).color(c.danger));
+                    });
+                    ui.add_space(4.0);
+                    let rt = RichText::new(source).family(FontFamily::Monospace).size(size * 0.84).color(c.muted);
+                    if opts.word_wrap {
+                        ui.add(egui::Label::new(rt).wrap());
                     } else {
-                        job.wrap.max_width = f32::INFINITY;
-                        egui::ScrollArea::horizontal().id_salt(("mermaid_code", self.code_blocks)).show(ui, |ui| {
-                            ui.add(egui::Label::new(job).extend());
+                        egui::ScrollArea::horizontal().id_salt(("mermaid_err_code", block_idx)).show(ui, |ui| {
+                            ui.add(egui::Label::new(rt).extend());
                         });
                     }
-                    return;
                 }
-
-                match state {
-                    Some(crate::mermaid::DiagramState::Loading) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new("Rendering diagram…").size(12.5).color(c.muted));
-                        });
-                    }
-                    Some(crate::mermaid::DiagramState::Ready { uri, bytes }) => {
-                        let max_w = ui.available_width().max(1.0);
-                        let resp = ui.add(
-                            egui::Image::from_bytes(uri.clone(), bytes.clone())
-                                .fit_to_original_size(1.0)
-                                .max_width(max_w)
-                                .corner_radius(CornerRadius::same(6))
-                                .sense(Sense::click()),
-                        );
-                        if resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Click to expand")
-                            .clicked()
-                        {
-                            self.zoom_mermaid = Some((uri, bytes));
-                        }
-                    }
-                    Some(crate::mermaid::DiagramState::Failed(err)) => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("{}  {err}", icon::WARNING_CIRCLE)).size(12.0).color(c.danger));
-                        });
-                        ui.add_space(4.0);
-                        let rt = RichText::new(source).family(FontFamily::Monospace).size(self.size * 0.84).color(c.muted);
-                        if self.word_wrap {
-                            ui.add(egui::Label::new(rt).wrap());
-                        } else {
-                            egui::ScrollArea::horizontal().id_salt(("mermaid_err_code", self.code_blocks)).show(ui, |ui| {
-                                ui.add(egui::Label::new(rt).extend());
-                            });
-                        }
-                    }
-                    None => {}
-                }
-            });
-        ui.add_space(self.size * 0.7);
-    }
-
-    fn table_ui(&mut self, ui: &mut Ui, table: Table) {
-        self.tables += 1;
-        let size = self.size;
-        let c = self.c;
-        let mut clicked = None;
-        egui::Frame::new()
-            .stroke(Stroke::new(1.0, c.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt(("md_table_scroll", self.tables))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        egui::Grid::new(("md_table", self.tables))
-                            .striped(true)
-                            .spacing([24.0, 8.0])
-                            .show(ui, |ui| {
-                                for (r, row) in table.rows.iter().enumerate() {
-                                    for cell in row {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            for span in cell {
-                                                if let Some(url) = span_ui(
-                                                    ui,
-                                                    span,
-                                                    size * 0.95,
-                                                    r == 0,
-                                                    false,
-                                                    &c,
-                                                    &self.find_query,
-                                                    self.find_active,
-                                                    self.find_jump,
-                                                    &mut self.find_count,
-                                                ) {
-                                                    clicked = Some(url);
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-            });
-        if clicked.is_some() {
-            self.clicked = clicked;
-        }
-        ui.add_space(self.size * 0.7);
-    }
+                None => {}
+            }
+        });
+    ui.add_space(size * 0.7);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1190,8 +1344,16 @@ fn span_ui(
         if st.strike {
             rt = rt.strikethrough();
         }
-        if let Some(color) = st.color {
+        if st.task.is_some() {
+            let color = if st.task_done { c.accent } else { c.faint };
             rt = rt.color(color);
+        } else if st.task_done {
+            rt = rt.color(c.muted);
+        }
+        if let Some(color_name) = &st.color_name {
+            if let Some(color) = c.text_color(color_name) {
+                rt = rt.color(color);
+            }
         }
         if st.code {
             rt = rt.family(FontFamily::Monospace).size(size * 0.86).color(c.green).background_color(c.code_bg);
@@ -1209,7 +1371,11 @@ fn span_ui(
         return tick.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked().then(|| format!("task:{nth}"));
     }
 
-    let matches = crate::app::find_matches(&span.text, find_query);
+    let matches = if find_query.is_empty() {
+        Vec::new()
+    } else {
+        crate::app::find_matches(&span.text, find_query)
+    };
     if matches.is_empty() {
         let rt = style_text(&span.text, None);
         return match &st.link {
@@ -1339,5 +1505,53 @@ mod tests {
         assert_eq!((hs[2].level, hs[2].title.as_str(), hs[2].index), (3, "Detail", 2));
         assert!(src[hs[0].byte_offset..].starts_with("# Title"));
         assert!(src[hs[1].byte_offset..].starts_with("## Sub section"));
+    }
+
+    #[test]
+    fn is_rule_matches_without_allocating() {
+        assert!(is_rule("---"));
+        assert!(is_rule("***"));
+        assert!(is_rule("___"));
+        assert!(is_rule("- - -\n"));
+        assert!(!is_rule("--"));
+        assert!(!is_rule("---a"));
+        assert!(!is_rule("abc"));
+    }
+
+    #[test]
+    fn preview_cache_parses_all_blocks_and_reuses_on_same_source() {
+        let src = "# Title\n\nHello **world** [[Other]]\n\n- [x] Done\n\n```rust\nlet x = 1;\n```\n\n```mermaid\nflowchart TD\nA-->B\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n---\n\n![](.attachments/pic.png)\n";
+        let mut cache = PreviewCache::default();
+        assert!(cache.ensure_parsed("note.md", src));
+        assert!(!cache.ensure_parsed("note.md", src));
+        assert!(cache.blocks.iter().any(|b| matches!(b, PreviewBlock::Code { lang, .. } if lang == "rust")));
+        assert!(cache.blocks.iter().any(|b| matches!(b, PreviewBlock::Code { lang, .. } if lang == "mermaid")));
+        assert!(cache.blocks.iter().any(|b| matches!(b, PreviewBlock::Table { .. })));
+        assert!(cache.blocks.iter().any(|b| matches!(b, PreviewBlock::HLine)));
+        assert!(cache.blocks.iter().any(|b| matches!(b, PreviewBlock::Image { .. })));
+
+        // Content change invalidates the cache.
+        assert!(cache.ensure_parsed("note.md", "# Updated\n"));
+        assert_eq!(cache.blocks.iter().filter(|b| matches!(b, PreviewBlock::Code { .. })).count(), 0);
+    }
+
+    #[test]
+    fn preview_and_highlight_large_document_consistency() {
+        let mut doc = String::with_capacity(30_000);
+        doc.push_str("# Large Document\n\n");
+        for i in 0..150 {
+            doc.push_str(&format!(
+                "## Section {i}\n\nParagraph {i} with **bold**, *italic*, `code`, and [[Note-{i}]]. \
+                 Extra content to simulate a realistic long desktop engineering note with headings, \
+                 links, formatting, and search terms repeated cleanly across paragraphs.\n\n"
+            ));
+        }
+        assert!(doc.len() > 25_000);
+        let blocks = parse_preview_blocks(&doc);
+        let hs = headings(&doc);
+        assert_eq!(hs.len(), 151);
+        assert!(!blocks.is_empty());
+        let job = highlight(&doc, &Visuals::dark(), 14.0, &|_| 0.0);
+        assert_eq!(job.text, doc);
     }
 }

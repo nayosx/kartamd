@@ -61,9 +61,11 @@ impl App {
             Dialog::Clone { .. } => ("Clone a vault", icon::DOWNLOAD_SIMPLE, "Clone", false),
             Dialog::EmptyTrash => ("Empty the trash?", icon::TRASH, "Empty trash", true),
             Dialog::DeleteForever { .. } => ("Delete forever?", icon::TRASH, "Delete forever", true),
+            Dialog::ExternalConflict { .. } => ("File changed on disk", icon::WARNING_CIRCLE, "", true),
         };
         let mut submit = false;
         let mut move_to: Option<String> = None;
+        let mut conflict_action: Option<Action> = None;
 
         let modal = Modal::new(Id::new("dialog"))
             .backdrop_color(Color32::from_black_alpha(if ctx.theme() == egui::Theme::Dark { 130 } else { 70 }))
@@ -125,6 +127,28 @@ impl App {
                     Dialog::EmptyTrash => muted(ui, "Everything in the trash will be deleted for good. This can't be undone."),
                     Dialog::DeleteForever { name } => {
                         muted(ui, &format!("“{name}” will be deleted for good. This can't be undone."));
+                    }
+                    Dialog::ExternalConflict { rel } => {
+                        muted(
+                            ui,
+                            &format!(
+                                "“{}” changed on disk while you had unsaved edits. Nothing was overwritten.",
+                                vault::stem(rel)
+                            ),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if widgets::button(ui, Kind::Primary, icon::COPY_SIMPLE, "Save copy").clicked() {
+                                conflict_action = Some(Action::SaveConflictCopy);
+                            }
+                            if widgets::button(ui, Kind::Secondary, icon::ARROW_CLOCKWISE, "Reload from disk").clicked()
+                            {
+                                conflict_action = Some(Action::ReloadFromDisk);
+                            }
+                            if widgets::button(ui, Kind::Danger, icon::WARNING_CIRCLE, "Overwrite disk").clicked() {
+                                conflict_action = Some(Action::SaveForceOverwrite);
+                            }
+                        });
                     }
                     Dialog::Tags { text, .. } => {
                         submit |= field(ui, text, "groceries, home");
@@ -203,7 +227,11 @@ impl App {
             submit = true;
         }
         let close = modal.should_close();
-        if let Some(folder) = move_to {
+        if let Some(action) = conflict_action {
+            self.dialog = None;
+            self.actions.push(action);
+            self.focus_editor = true;
+        } else if let Some(folder) = move_to {
             if let Some(Dialog::Move { rel, copy }) = self.dialog.take() {
                 if copy {
                     self.copy_to(&rel, &folder);

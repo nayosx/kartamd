@@ -191,8 +191,21 @@ fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     git(Some(root), args)
 }
 
+fn is_vault_repo_root(root: &Path) -> bool {
+    let Ok(top) = run(root, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let top_path = PathBuf::from(top.trim());
+    let top_canon = std::fs::canonicalize(&top_path).unwrap_or(top_path);
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    top_canon == root_canon
+}
+
 pub fn status(root: &Path) -> Status {
     let mut st = Status::default();
+    if !is_vault_repo_root(root) {
+        return st;
+    }
     let Ok(out) = run(root, &["status", "--porcelain=v1", "--branch", "--", "."]) else {
         return st;
     };
@@ -221,10 +234,16 @@ pub fn status(root: &Path) -> Status {
 /// sides, both versions are kept (like the Android app): ours stays at the original path
 /// and theirs is saved next to it as "Note (conflict).md".
 pub fn sync(root: &Path) -> Result<String, String> {
+    if !is_vault_repo_root(root) {
+        return Err("This folder is inside another git repository, not its own vault root.".into());
+    }
+    if run(root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        return Err("A git merge is already in progress. Finish or abort it before syncing.".into());
+    }
     let mut done = Vec::new();
 
-    run(root, &["add", "-A", "--", "."])?;
-    let staged = run(root, &["diff", "--cached", "--name-only"])?;
+    run(root, &["add", "-A", "--", ".", ":(exclude).kartamd-tmp-*", ":(exclude)**/.kartamd-tmp-*"])?;
+    let staged = run(root, &["diff", "--cached", "--name-only", "--", "."])?;
     let files: Vec<&str> = staged.lines().filter(|l| !l.is_empty()).collect();
     if !files.is_empty() {
         run(root, &["commit", "-q", "-m", &commit_message(&files)])?;
@@ -323,7 +342,7 @@ fn resolve_conflicts(root: &Path) -> Result<usize, String> {
         if ours && theirs {
             let copy = free_name(&path, "conflict", |p| root.join(p).exists());
             let their_text = git_bytes(Some(root), &["show", &format!(":3:{path}")])?;
-            std::fs::write(root.join(&copy), their_text).map_err(|e| e.to_string())?;
+            crate::vault::atomic_write(&root.join(&copy), &their_text).map_err(|e| e.to_string())?;
             run(root, &["checkout", "--ours", "--", &path])?;
             run(root, &["add", "--", &path, &copy])?;
             kept += 1;
@@ -373,7 +392,11 @@ fn init(root: &Path) -> Result<String, String> {
     run(root, &["config", "core.autocrlf", "false"])?;
     let ignore = root.join(".gitignore");
     if !ignore.exists() {
-        std::fs::write(&ignore, format!("{}/\n", crate::vault::TRASH)).map_err(|e| e.to_string())?;
+        let content = format!(
+            "{}/\n.kartamd-tmp-*\n.DS_Store\nThumbs.db\n.env\n.env.*\n*.pem\n*.key\n",
+            crate::vault::TRASH
+        );
+        crate::vault::atomic_write(&ignore, content.as_bytes()).map_err(|e| e.to_string())?;
     }
     sync(root)?;
     Ok("Initialized git repository".into())
@@ -514,5 +537,64 @@ mod tests {
         assert_eq!(sync(&dir).unwrap(), "No remote configured");
         assert_eq!(repo_name("git@github.com:me/my-notes.git"), "my-notes");
         assert_eq!(repo_name("https://example.com/x/vault/"), "vault");
+    }
+
+    #[test]
+    fn nested_folder_inside_parent_repo_is_not_treated_as_vault_repo() {
+        let parent = temp_dir("git-parent");
+        run(&parent, &["init", "-q"]).unwrap();
+        configure(&parent);
+        fs::write(parent.join("parent.txt"), "unrelated").unwrap();
+        run(&parent, &["add", "parent.txt"]).unwrap();
+
+        let vault = parent.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("note.md"), "hello").unwrap();
+
+        assert!(!status(&vault).is_repo);
+        assert!(sync(&vault).is_err());
+
+        let staged = run(&parent, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged.trim(), "parent.txt");
+    }
+
+    #[test]
+    fn sync_respects_gitignore_and_excludes_atomic_temp_files() {
+        let dir = temp_dir("git-ignore");
+        fs::write(dir.join("note.md"), "ok\n").unwrap();
+        fs::create_dir_all(dir.join(".trash")).unwrap();
+        fs::write(dir.join(".trash/old.md"), "trash\n").unwrap();
+        fs::write(dir.join(".kartamd-tmp-999-0-note.md"), "partial\n").unwrap();
+        fs::write(dir.join("secret.key"), "private\n").unwrap();
+        fs::write(dir.join(".env"), "TOKEN=123\n").unwrap();
+
+        run(&dir, &["init", "-q"]).unwrap();
+        configure(&dir);
+        init(&dir).unwrap();
+        let mut gi = fs::read_to_string(dir.join(".gitignore")).unwrap();
+        gi.push_str("custom.ignored\n");
+        fs::write(dir.join(".gitignore"), gi).unwrap();
+        fs::write(dir.join("custom.ignored"), "ignored\n").unwrap();
+        sync(&dir).unwrap();
+
+        let tracked = run(&dir, &["ls-files"]).unwrap();
+        let files: Vec<&str> = tracked.lines().collect();
+        assert_eq!(files, vec![".gitignore", "note.md"]);
+    }
+
+    #[test]
+    fn sync_refuses_when_merge_already_in_progress() {
+        let dir = temp_dir("git-merge-head");
+        run(&dir, &["init", "-q"]).unwrap();
+        configure(&dir);
+        fs::write(dir.join("a.md"), "one\n").unwrap();
+        sync(&dir).unwrap();
+
+        let head = run(&dir, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(dir.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+        fs::write(dir.join("b.md"), "two\n").unwrap();
+
+        let err = sync(&dir).unwrap_err();
+        assert!(err.contains("merge is already in progress"), "{err}");
     }
 }

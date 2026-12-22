@@ -13,7 +13,39 @@ use eframe::egui::{
     CornerRadius, Frame, Id, Margin, ScrollArea, Stroke, TextBuffer, Ui,
 };
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
+
+#[derive(Clone, PartialEq, Eq)]
+struct EditorLayoutKey {
+    rel: String,
+    dark: bool,
+    theme: theme::ThemeName,
+    font_size_bits: u32,
+    wrap: bool,
+    wrap_width_bits: u32,
+    ppp_bits: u32,
+    find_query: String,
+    find_active: usize,
+    pic_sig: u64,
+}
+
+pub(crate) struct EditorLayoutCache {
+    key: EditorLayoutKey,
+    galley: Arc<egui::Galley>,
+}
+
+fn pictures_signature(pictures: &HashMap<String, Picture>, width: f32) -> u64 {
+    let mut keys: Vec<&String> = pictures.keys().collect();
+    keys.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for k in keys {
+        k.hash(&mut h);
+        pictures[k].fit(width).y.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
 
 /// Formatting toolbar commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +136,7 @@ impl App {
             }
         }
         n.edited = Some(Instant::now());
+        n.touch();
         state.set_undoer(undoer);
         state.store(&self.ctx, id);
         self.focus_editor = true;
@@ -158,6 +191,7 @@ impl App {
         state.set_undoer(undoer);
         state.store(&self.ctx, id);
         n.edited = Some(Instant::now());
+        n.touch();
         self.focus_editor = true;
     }
 
@@ -212,18 +246,11 @@ impl App {
         let readable = self.s.readable_width;
         let focus = std::mem::take(&mut self.focus_editor);
         let jump_heading = self.jump_heading.map(|(byte_off, _)| byte_off);
-        let find_info = self.find.as_ref().map(|f| (f.query.clone(), f.current, f.jump));
         let root = self.vault.as_ref().map(|v| v.root.clone());
         let modal_open = self.search.is_some() || self.dialog.is_some();
-
-        // Gather autocomplete candidates from the vault (cheap snapshot).
-        let (all_note_names, all_tag_names): (Vec<String>, Vec<String>) = match &self.vault {
-            Some(v) => (
-                v.notes.iter().map(|note| note.name.clone()).collect(),
-                v.all_tags().into_iter().map(|(t, _)| t).collect(),
-            ),
-            None => (Vec::new(), Vec::new()),
-        };
+        let vault_ref = self.vault.as_ref();
+        let layout_cache = &mut self.editor_layout;
+        let active_find = self.find.as_mut();
 
         let Some(n) = &mut self.note else { return (0.0, 0.0) };
         let id = editor_id(&n.rel);
@@ -232,56 +259,63 @@ impl App {
         // Handle autocomplete navigation & acceptance BEFORE TextEdit consumes Arrow/Enter/Tab/Esc.
         let mut applied_completion = false;
         if has_editor_focus && !modal_open {
-            let cur = TextEditState::load(ui.ctx(), id)
-                .and_then(|s| s.cursor.char_range())
-                .map(|r| r.primary.index.0);
-            if let Some(cursor_char) = cur {
-                if let Some(trigger) = completion_trigger(&n.text, cursor_char) {
-                    if self.complete_dismissed != Some(trigger.start_char) {
-                        let cands = completion_candidates(&trigger, &all_note_names, &all_tag_names);
-                        if !cands.is_empty() {
-                            self.complete_selected = self.complete_selected.min(cands.len() - 1);
-                            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-                                self.complete_selected = (self.complete_selected + 1) % cands.len();
-                            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
-                                self.complete_selected = if self.complete_selected == 0 {
-                                    cands.len() - 1
-                                } else {
-                                    self.complete_selected - 1
-                                };
-                            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                                self.complete_dismissed = Some(trigger.start_char);
-                            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
-                                || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                            {
-                                let choice = &cands[self.complete_selected];
-                                let old = n.text.clone();
-                                let (new_text, new_cursor) = apply_completion(&n.text, &trigger, cursor_char, choice);
-                                n.text = new_text;
-                                n.edited = Some(Instant::now());
-                                let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                                let mut undoer = state.undoer();
-                                undoer.add_undo(&(CCursorRange::one(CCursor::new(cursor_char)), old));
-                                state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(new_cursor))));
-                                state.set_undoer(undoer);
-                                state.store(ui.ctx(), id);
-                                self.complete_selected = 0;
-                                self.complete_dismissed = None;
-                                applied_completion = true;
+            if let Some(v) = vault_ref {
+                let cur = TextEditState::load(ui.ctx(), id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| r.primary.index.0);
+                if let Some(cursor_char) = cur {
+                    if let Some(trigger) = completion_trigger(&n.text, cursor_char) {
+                        if self.complete_dismissed != Some(trigger.start_char) {
+                            let cands = completion_candidates(&trigger, v);
+                            if !cands.is_empty() {
+                                self.complete_selected = self.complete_selected.min(cands.len() - 1);
+                                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                                    self.complete_selected = (self.complete_selected + 1) % cands.len();
+                                } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                                    self.complete_selected = if self.complete_selected == 0 {
+                                        cands.len() - 1
+                                    } else {
+                                        self.complete_selected - 1
+                                    };
+                                } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                                    self.complete_dismissed = Some(trigger.start_char);
+                                } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+                                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                                {
+                                    let choice = &cands[self.complete_selected];
+                                    let old = n.text.clone();
+                                    let (new_text, new_cursor) = apply_completion(&n.text, &trigger, cursor_char, choice);
+                                    n.text = new_text;
+                                    n.edited = Some(Instant::now());
+                                    n.touch();
+                                    let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                                    let mut undoer = state.undoer();
+                                    undoer.add_undo(&(CCursorRange::one(CCursor::new(cursor_char)), old));
+                                    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(new_cursor))));
+                                    state.set_undoer(undoer);
+                                    state.store(ui.ctx(), id);
+                                    self.complete_selected = 0;
+                                    self.complete_dismissed = None;
+                                    applied_completion = true;
+                                }
                             }
                         }
+                    } else {
+                        self.complete_dismissed = None;
+                        self.complete_selected = 0;
                     }
-                } else {
-                    self.complete_dismissed = None;
-                    self.complete_selected = 0;
                 }
             }
         }
 
-        let matches = find_info.as_ref().map(|(q, _, _)| crate::app::find_matches(&n.text, q)).unwrap_or_default();
-        let active = find_info.as_ref().map_or(0, |(_, a, _)| *a);
-        let jump = find_info.as_ref().is_some_and(|(_, _, j)| *j);
+        let (find_query, active, jump, matches): (String, usize, bool, &[ (usize, usize) ]) = match active_find {
+            Some(f) => (f.query.clone(), f.current, f.jump, f.matches(&n.rel, n.rev, &n.text)),
+            None => (String::new(), 0, false, &[]),
+        };
         let pictures = root.map(|root| pictures(ui.ctx(), &root, &n.rel, &n.text)).unwrap_or_default();
+        let note_rel = n.rel.clone();
+        let cur_theme = theme::current();
+        let cur_ppp = ui.ctx().pixels_per_point();
         let mut follow = None;
         let mut popup_info: Option<(CompletionTrigger, usize, Vec<String>, egui::Pos2)> = None;
         let mut scroll = if wrap {
@@ -298,13 +332,32 @@ impl App {
                     let mut pic_width = crate::layout::READABLE_WIDTH;
                     let mut layouter = |ui: &Ui, text: &dyn TextBuffer, wrap_width: f32| {
                         pic_width = if wrap { wrap_width } else { crate::layout::READABLE_WIDTH };
+                        let key = EditorLayoutKey {
+                            rel: note_rel.clone(),
+                            dark: ui.visuals().dark_mode,
+                            theme: cur_theme,
+                            font_size_bits: size.to_bits(),
+                            wrap,
+                            wrap_width_bits: if wrap { wrap_width.to_bits() } else { f32::INFINITY.to_bits() },
+                            ppp_bits: cur_ppp.to_bits(),
+                            find_query: find_query.clone(),
+                            find_active: active,
+                            pic_sig: pictures_signature(&pictures, pic_width),
+                        };
+                        if let Some(cached) = layout_cache.as_ref() {
+                            if cached.key == key && cached.galley.text() == text.as_str() {
+                                return Arc::clone(&cached.galley);
+                            }
+                        }
                         let room = |url: &str| pictures.get(url).map_or(0.0, |p| p.fit(pic_width).y + PICTURE_GAP);
                         let mut job = markdown::highlight(text.as_str(), ui.visuals(), size, &room);
                         if !matches.is_empty() {
-                            markdown::highlight_matches(&mut job, &matches, active, ui.visuals());
+                            markdown::highlight_matches(&mut job, matches, active, ui.visuals());
                         }
                         job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
-                        ui.fonts_mut(|f| f.layout_job(job))
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        *layout_cache = Some(EditorLayoutCache { key, galley: Arc::clone(&galley) });
+                        galley
                     };
                     let out = egui::TextEdit::multiline(&mut n.text)
                         .id(id)
@@ -345,6 +398,7 @@ impl App {
                     }
                     if out.response.changed() {
                         n.edited = Some(Instant::now());
+                        n.touch();
                         // Enter in a list starts the next item (or ends the list on an empty one).
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
                         if let Some(range) = out.cursor_range.filter(|_| enter) {
@@ -374,7 +428,9 @@ impl App {
                             let cur_char = range.primary.index.0;
                             if let Some(trigger) = completion_trigger(&n.text, cur_char) {
                                 if self.complete_dismissed != Some(trigger.start_char) {
-                                    let cands = completion_candidates(&trigger, &all_note_names, &all_tag_names);
+                                    let cands = vault_ref
+                                        .map(|v| completion_candidates(&trigger, v))
+                                        .unwrap_or_default();
                                     if !cands.is_empty() {
                                         let rect = out.galley.pos_from_cursor(range.primary);
                                         let anchor = out.galley_pos + egui::vec2(rect.left(), rect.bottom() + 4.0);
@@ -442,6 +498,7 @@ impl App {
                 let (new_text, new_cursor) = apply_completion(&n.text, &trigger, cur_char, &choice);
                 n.text = new_text;
                 n.edited = Some(Instant::now());
+                n.touch();
                 let mut state = TextEditState::load(ui.ctx(), id).unwrap_or_default();
                 let mut undoer = state.undoer();
                 undoer.add_undo(&(CCursorRange::one(CCursor::new(cur_char)), old));
@@ -486,11 +543,13 @@ impl App {
                         let p = theme::palette(ui.ctx());
                         ui.label(egui::RichText::new("This note is empty. Switch to Edit to start writing.").color(p.muted));
                     }
-                    preview_out = markdown::preview(
+                    preview_out = markdown::preview_cached(
                         ui,
+                        &mut self.preview_cache,
                         &n.text,
                         size,
                         &images,
+                        v.generation,
                         markdown::PreviewOptions {
                             word_wrap: wrap,
                             render_mermaid,
@@ -498,6 +557,7 @@ impl App {
                             find_active,
                             find_jump,
                             jump_heading,
+                            editing_since: n.edited,
                         },
                     );
                     ui.add_space(60.0);
@@ -698,26 +758,36 @@ pub(crate) fn completion_trigger(text: &str, cursor_char: usize) -> Option<Compl
     None
 }
 
-fn completion_candidates(trigger: &CompletionTrigger, notes: &[String], tags: &[String]) -> Vec<String> {
+fn completion_candidates(trigger: &CompletionTrigger, v: &scrap_core::vault::Vault) -> Vec<String> {
     let q = trigger.query.trim().to_lowercase();
-    let pool = if trigger.kind == CompletionKind::Wiki { notes } else { tags };
-    let mut scored: Vec<(i32, &str)> = pool
-        .iter()
-        .filter_map(|item| {
-            let low = item.to_lowercase();
-            if q.is_empty() {
-                Some((0, item.as_str()))
-            } else if low == q {
-                None
-            } else if low.starts_with(&q) {
-                Some((100 - item.len() as i32, item.as_str()))
-            } else if low.contains(&q) {
-                Some((50 - item.len() as i32, item.as_str()))
-            } else {
-                None
+    let score = |item: &str| {
+        let low = item.to_lowercase();
+        if q.is_empty() {
+            Some(0)
+        } else if low == q {
+            None
+        } else if low.starts_with(&q) {
+            Some(100 - item.len() as i32)
+        } else if low.contains(&q) {
+            Some(50 - item.len() as i32)
+        } else {
+            None
+        }
+    };
+    let mut scored: Vec<(i32, &str)> = Vec::new();
+    if trigger.kind == CompletionKind::Wiki {
+        for note in &v.notes {
+            if let Some(s) = score(&note.name) {
+                scored.push((s, note.name.as_str()));
             }
-        })
-        .collect();
+        }
+    } else {
+        for (tag, _) in v.all_tags_slice() {
+            if let Some(s) = score(tag) {
+                scored.push((s, tag.as_str()));
+            }
+        }
+    }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     scored.into_iter().take(8).map(|(_, s)| s.to_string()).collect()
 }

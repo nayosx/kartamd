@@ -15,7 +15,7 @@
 use eframe::egui;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -267,8 +267,9 @@ fn install(release: &Release) -> Result<Outcome, String> {
             Ok(Outcome::Restart(Restart { version, program: target.clone(), args: restart_args() }))
         }
         Method::Setup => {
+            let name = sanitize_asset_name(&asset.name)?;
             let dir = scratch_dir()?;
-            let setup = dir.join(&asset.name);
+            let setup = dir.join(name);
             download(asset, &setup)?;
             // Runs when KartaMD exits; setup waits for it to close, installs into the same
             // place (it remembers per-user or all-users) and starts KartaMD again.
@@ -285,8 +286,9 @@ fn install(release: &Release) -> Result<Outcome, String> {
             }))
         }
         Method::MacBundle(bundle) => {
+            let name = sanitize_asset_name(&asset.name)?;
             let dir = scratch_dir()?;
-            let dmg = dir.join(&asset.name);
+            let dmg = dir.join(name);
             download(asset, &dmg)?;
             replace_bundle(bundle, &dmg, &dir)?;
             let _ = std::fs::remove_dir_all(&dir);
@@ -297,13 +299,13 @@ fn install(release: &Release) -> Result<Outcome, String> {
             }))
         }
         Method::Package => {
+            let name = sanitize_asset_name(&asset.name)?;
             let dir = downloads_dir();
-            let file = dir.join(&asset.name);
+            let file = dir.join(name);
             download(asset, &file)?;
             Command::new("xdg-open").arg(&file).spawn().map_err(|e| format!("couldn't open the installer: {e}"))?;
             Ok(Outcome::Handoff(format!(
-                "Downloaded {} to {}. Finish installing it in the window that opened, then restart KartaMD.",
-                asset.name,
+                "Downloaded {name} to {}. Finish installing it in the window that opened, then restart KartaMD.",
                 dir.display()
             )))
         }
@@ -311,16 +313,74 @@ fn install(release: &Release) -> Result<Outcome, String> {
     }
 }
 
-/// Downloads an asset and checks it against GitHub's published SHA-256.
-fn download(asset: &ApiAsset, to: &Path) -> Result<(), String> {
-    let _ = std::fs::remove_file(to);
-    curl(&["-fsSL", "-o", &to.to_string_lossy(), &asset.browser_download_url])?;
-    if let Some(expected) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
-        let actual = sha256(to)?;
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = std::fs::remove_file(to);
-            return Err("the download didn't match its published checksum".into());
+fn parse_sha256_digest(digest: Option<&str>) -> Result<&str, String> {
+    let Some(raw) = digest else {
+        return Err("Update aborted: release asset is missing a SHA-256 checksum.".into());
+    };
+    let Some(hex) = raw.strip_prefix("sha256:") else {
+        return Err("Update aborted: release asset has an invalid SHA-256 checksum.".into());
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Update aborted: release asset has an invalid SHA-256 checksum.".into());
+    }
+    Ok(hex)
+}
+
+fn verify_sha256_file(path: &Path, digest: Option<&str>) -> Result<(), String> {
+    let expected = match parse_sha256_digest(digest) {
+        Ok(hex) => hex,
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
         }
+    };
+    let actual = sha256(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = std::fs::remove_file(path);
+        return Err("the download didn't match its published checksum".into());
+    }
+    Ok(())
+}
+
+fn sanitize_asset_name(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains(['\0', '/', '\\', ':'])
+    {
+        return Err(format!("Update aborted: invalid asset filename '{name}'."));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err(format!("Update aborted: invalid asset filename '{name}'.")),
+    }
+}
+
+fn validate_download_url(url: &str) -> Result<&str, String> {
+    if !url.starts_with("https://")
+        || url.len() <= "https://".len()
+        || url.chars().any(|c| c.is_ascii_whitespace() || c.is_control())
+    {
+        return Err("Update aborted: invalid download URL.".into());
+    }
+    Ok(url)
+}
+
+/// Downloads an asset to a staged `.part` file and verifies GitHub's published SHA-256.
+fn download(asset: &ApiAsset, to: &Path) -> Result<(), String> {
+    parse_sha256_digest(asset.digest.as_deref())?;
+    let url = validate_download_url(&asset.browser_download_url)?;
+    let part = with_suffix(to, ".part");
+    let _ = std::fs::remove_file(&part);
+    if let Err(e) = curl(&["-fsSL", "-o", &part.to_string_lossy(), "--", url]) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    verify_sha256_file(&part, asset.digest.as_deref())?;
+    let _ = std::fs::remove_file(to);
+    if let Err(e) = std::fs::rename(&part, to) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("can't finalize download {}: {e}", to.display()));
     }
     Ok(())
 }
@@ -475,5 +535,61 @@ mod tests {
             sha256(&target).unwrap(),
             "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437"
         );
+    }
+
+    #[test]
+    fn rejects_missing_or_malformed_sha256_digest() {
+        let valid = "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437";
+        let valid_upper = valid.to_ascii_uppercase();
+        assert!(parse_sha256_digest(None).is_err());
+        assert!(parse_sha256_digest(Some("")).is_err());
+        assert!(parse_sha256_digest(Some(&format!("sha512:{valid}"))).is_err());
+        assert!(parse_sha256_digest(Some("sha256:abcd")).is_err());
+        assert!(parse_sha256_digest(Some(&format!("sha256:z{}", &valid[1..]))).is_err());
+        assert_eq!(parse_sha256_digest(Some(&format!("sha256:{valid}"))).unwrap(), valid);
+        assert_eq!(parse_sha256_digest(Some(&format!("sha256:{valid_upper}"))).unwrap(), valid_upper);
+    }
+
+    #[test]
+    fn verify_sha256_file_accepts_valid_and_deletes_corrupt() {
+        let dir = std::env::temp_dir().join(format!("kartamd-update-sha-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("payload.bin");
+        let valid = "sha256:11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437";
+        let wrong = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+        std::fs::write(&file, "new").unwrap();
+        assert!(verify_sha256_file(&file, Some(valid)).is_ok());
+        assert!(file.exists());
+
+        assert!(verify_sha256_file(&file, Some(wrong)).is_err());
+        assert!(!file.exists());
+
+        std::fs::write(&file, "new").unwrap();
+        assert!(verify_sha256_file(&file, None).is_err());
+        assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_asset_names_against_path_traversal() {
+        for bad in ["", ".hidden", "..", "../evil.exe", "sub/evil.dmg", "sub\\evil.exe", "/etc/passwd", "C:evil.exe", "a\0b"] {
+            assert!(sanitize_asset_name(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert_eq!(
+            sanitize_asset_name("kartamd-0.1.0-macos-universal.dmg").unwrap(),
+            "kartamd-0.1.0-macos-universal.dmg"
+        );
+    }
+
+    #[test]
+    fn validates_https_download_urls() {
+        for bad in ["http://example.com/a", "file:///etc/passwd", "", "https://", "https://example.com/a b", "-o"] {
+            assert!(validate_download_url(bad).is_err(), "expected err for {bad:?}");
+        }
+        let ok = "https://github.com/nayosx/kartamd/releases/download/v0.1.0/app.dmg";
+        assert_eq!(validate_download_url(ok).unwrap(), ok);
     }
 }

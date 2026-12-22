@@ -178,10 +178,8 @@ impl App {
                     row.caret = Some(open);
                     row.detail = Some(&count_str);
                     let resp = widgets::row(ui, row);
-                    if resp.clicked() {
-                        if !self.expanded_tags.remove(&tag) {
-                            self.expanded_tags.insert(tag.clone());
-                        }
+                    if resp.clicked() && !self.expanded_tags.remove(&tag) {
+                        self.expanded_tags.insert(tag.clone());
                     }
                     let tag_for_menu = tag.clone();
                     resp.context_menu(|ui| {
@@ -192,9 +190,7 @@ impl App {
                         }
                     });
                     if open {
-                        let mut matched: Vec<usize> = (0..v.notes.len())
-                            .filter(|&i| scrap_core::meta::has_tag(&v.notes[i].content, &tag))
-                            .collect();
+                        let mut matched: Vec<usize> = v.notes_with_tag(&tag).to_vec();
                         matched.sort_by_key(|&i| (!v.notes[i].pinned(), v.notes[i].name.to_lowercase()));
                         for i in matched {
                             let glyph = v.notes[i].pinned().then_some(icon::PUSH_PIN);

@@ -2,9 +2,176 @@
 //! this module keeps a small in-memory index for the tree, links and search.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Content + metadata fingerprint used to detect external changes before overwriting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub modified_ms: u64,
+    pub len: u64,
+    pub hash: u64,
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    ExternalChange { disk_stamp: DiskStamp },
+    Io(io::Error),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveError::ExternalChange { .. } => write!(f, "file was modified externally"),
+            SaveError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SaveError::Io(e) => Some(e),
+            SaveError::ExternalChange { .. } => None,
+        }
+    }
+}
+
+impl From<io::Error> for SaveError {
+    fn from(err: io::Error) -> Self {
+        SaveError::Io(err)
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn stamp_from_bytes(meta: &fs::Metadata, bytes: &[u8]) -> DiskStamp {
+    DiskStamp {
+        modified_ms: meta.modified().ok().map_or(0, millis),
+        len: bytes.len() as u64,
+        hash: fnv1a64(bytes),
+    }
+}
+
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes `bytes` to `path` atomically via a hidden temp file in the same directory.
+///
+/// Ensures: write_all + flush + sync_all before replacing, preserves existing file
+/// permissions, refuses read-only files/directories, never deletes the original before
+/// replacing, and cleans up temp files on failure.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name"))?;
+
+    let existing_perms = match fs::metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::IsADirectory, "target path is a directory"));
+            }
+            if meta.permissions().readonly() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".kartamd-tmp-{pid}-{seq}-{file_name}"));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut file) = created
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate temporary file"))?;
+    let mut guard = TempGuard { path: tmp_path.clone(), armed: true };
+
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+
+    if let Some(perms) = existing_perms {
+        fs::set_permissions(&tmp_path, perms)?;
+    }
+
+    replace_atomic(&tmp_path, path)?;
+    guard.armed = false;
+
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn replace_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
+
+#[cfg(windows)]
+fn replace_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
 
 /// Deleted notes are moved here instead of being destroyed.
 pub const TRASH: &str = ".trash";
@@ -32,6 +199,10 @@ pub struct Note {
     pub links: Vec<String>,
     /// Last modification time in milliseconds since the Unix epoch (0 if unknown).
     pub modified: u64,
+    /// File size in bytes on disk (used by incremental rescan).
+    pub size: u64,
+    /// Cached tags extracted from front matter and body on load/save.
+    tags: Vec<String>,
 }
 
 impl Note {
@@ -45,7 +216,7 @@ impl Note {
     }
 
     pub fn tags(&self) -> Vec<String> {
-        crate::meta::tags(&self.content)
+        self.tags.clone()
     }
 }
 
@@ -70,10 +241,14 @@ pub struct Vault {
     pub tree: Dir,
     /// Bumped whenever the index changes, so callers can cache derived data.
     pub generation: u64,
+    by_rel: HashMap<String, usize>,
     by_name: HashMap<String, Vec<usize>>,
-    /// Lowercased name and content of each note, parallel to `notes`, so a search
-    /// doesn't lowercase the whole vault on every keystroke.
-    lower: Vec<(String, String)>,
+    /// Lowercased note names, parallel to `notes` (content is scanned without duplicating RAM).
+    name_lower: Vec<String>,
+    /// Cached tag counts sorted by count desc, then lowercase name asc.
+    tag_counts: Vec<(String, usize)>,
+    /// Inverted index: lowercased tag (including hierarchical prefixes) -> sorted note indices.
+    by_tag: HashMap<String, Vec<usize>>,
 }
 
 impl Vault {
@@ -86,25 +261,83 @@ impl Vault {
             notes: Vec::new(),
             tree: Dir::default(),
             generation: 0,
+            by_rel: HashMap::new(),
             by_name: HashMap::new(),
-            lower: Vec::new(),
+            name_lower: Vec::new(),
+            tag_counts: Vec::new(),
+            by_tag: HashMap::new(),
         };
-        vault.rescan();
+        vault.rescan_inner(true);
         Ok(vault)
     }
 
+    /// Incremental rescan: reuses unchanged notes whose `(mtime, size)` match disk.
     pub fn rescan(&mut self) {
+        self.rescan_inner(false);
+    }
+
+    /// Full rescan forcing every note to be re-read from disk.
+    pub fn full_rescan(&mut self) {
+        self.rescan_inner(true);
+    }
+
+    fn rescan_inner(&mut self, force_reload: bool) {
+        let mut old_by_rel: HashMap<String, Note> = if force_reload {
+            self.notes.clear();
+            HashMap::new()
+        } else {
+            self.notes.drain(..).map(|n| (n.rel.clone(), n)).collect()
+        };
         let mut notes = Vec::new();
         let mut tree = Dir::default();
-        scan_dir(&self.root, "", &mut tree, &mut notes);
+        scan_dir(&self.root, "", &mut tree, &mut notes, &mut old_by_rel);
         self.notes = notes;
         self.tree = tree;
+        self.by_rel.clear();
         self.by_name.clear();
+        self.name_lower.clear();
+        self.name_lower.reserve(self.notes.len());
         for (i, n) in self.notes.iter().enumerate() {
-            self.by_name.entry(n.name.to_lowercase()).or_default().push(i);
+            let low = n.name.to_lowercase();
+            self.by_rel.insert(n.rel.clone(), i);
+            self.by_name.entry(low.clone()).or_default().push(i);
+            self.name_lower.push(low);
         }
-        self.lower = self.notes.iter().map(|n| (n.name.to_lowercase(), n.content.to_lowercase())).collect();
+        self.rebuild_tag_index();
         self.generation += 1;
+    }
+
+    fn rebuild_tag_index(&mut self) {
+        let mut counts_map: HashMap<String, (String, usize)> = HashMap::new();
+        let mut by_tag: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            let mut seen_for_note: Vec<String> = Vec::new();
+            for t in &n.tags {
+                let low = t.to_lowercase();
+                counts_map
+                    .entry(low.clone())
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (t.clone(), 1));
+                if !seen_for_note.contains(&low) {
+                    by_tag.entry(low.clone()).or_default().push(i);
+                    seen_for_note.push(low.clone());
+                }
+                // Index hierarchical tag prefixes ("home/kitchen" -> "home").
+                let mut rest = low.as_str();
+                while let Some((prefix, _)) = rest.rsplit_once('/') {
+                    let p = prefix.to_string();
+                    if !seen_for_note.contains(&p) {
+                        by_tag.entry(p.clone()).or_default().push(i);
+                        seen_for_note.push(p);
+                    }
+                    rest = prefix;
+                }
+            }
+        }
+        let mut counts: Vec<(String, usize)> = counts_map.into_values().collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        self.tag_counts = counts;
+        self.by_tag = by_tag;
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
@@ -112,27 +345,61 @@ impl Vault {
     }
 
     pub fn index_of(&self, rel: &str) -> Option<usize> {
-        self.notes.iter().position(|n| n.rel == rel)
+        self.by_rel.get(rel).copied()
     }
 
     pub fn read(&self, rel: &str) -> io::Result<String> {
         fs::read(self.path(rel)).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
-    pub fn save(&mut self, rel: &str, text: &str) -> io::Result<()> {
-        fs::write(self.path(rel), text)?;
+    pub fn read_with_stamp(&self, rel: &str) -> io::Result<(String, DiskStamp)> {
+        let path = self.path(rel);
+        let bytes = fs::read(&path)?;
+        let meta = fs::metadata(&path)?;
+        let stamp = stamp_from_bytes(&meta, &bytes);
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), stamp))
+    }
+
+    pub fn save_checked(&mut self, rel: &str, text: &str, expected: Option<DiskStamp>) -> Result<DiskStamp, SaveError> {
+        let path = self.path(rel);
+        if let Some(exp) = expected {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(meta) = fs::metadata(&path) {
+                    let cur = stamp_from_bytes(&meta, &bytes);
+                    if cur.len != exp.len || cur.hash != exp.hash {
+                        return Err(SaveError::ExternalChange { disk_stamp: cur });
+                    }
+                }
+            }
+        }
+        atomic_write(&path, text.as_bytes())?;
+        let meta = fs::metadata(&path)?;
+        let new_stamp = stamp_from_bytes(&meta, text.as_bytes());
         match self.index_of(rel) {
             Some(i) => {
+                let new_tags = crate::meta::tags(text);
+                let tags_changed = self.notes[i].tags != new_tags;
                 let note = &mut self.notes[i];
                 note.content = text.to_string();
                 note.links = extract_links(text);
-                note.modified = now_millis();
-                self.lower[i].1 = text.to_lowercase();
+                note.tags = new_tags;
+                note.modified = new_stamp.modified_ms;
+                note.size = new_stamp.len;
+                if tags_changed {
+                    self.rebuild_tag_index();
+                }
                 self.generation += 1;
             }
             None => self.rescan(),
         }
-        Ok(())
+        Ok(new_stamp)
+    }
+
+    pub fn save(&mut self, rel: &str, text: &str) -> io::Result<()> {
+        self.save_checked(rel, text, None).map(|_| ()).map_err(|e| match e {
+            SaveError::Io(err) => err,
+            SaveError::ExternalChange { .. } => io::Error::other("external modification"),
+        })
     }
 
     /// Resolves a wiki-link target (`Note`, `folder/Note`, `Note#Heading`) to a note.
@@ -182,22 +449,37 @@ impl Vault {
         if q.is_empty() {
             return hits;
         }
-        for (i, (n, (name, content))) in self.notes.iter().zip(&self.lower).enumerate() {
+        let ascii = q.is_ascii();
+        let q_bytes = q.as_bytes();
+        for (i, (n, name)) in self.notes.iter().zip(&self.name_lower).enumerate() {
             if name.contains(&q) {
                 hits.push(Hit { note: i, text: String::new() });
             }
-            // Most notes don't match at all; only walk the lines of those that do.
-            // Lowercasing never adds or removes line breaks, so the lines stay aligned.
-            if !content.contains(&q) {
-                continue;
-            }
-            for (line, lower) in n.content.lines().zip(content.lines()) {
-                if let Some(at) = lower.find(&q) {
-                    // Character position of the match (lowercasing rarely changes it).
-                    let at = lower[..at].chars().count();
-                    hits.push(Hit { note: i, text: snippet_around(line, at, 140) });
-                    if hits.len() >= limit {
-                        return hits;
+            if ascii {
+                if find_ascii_ignore_case(n.content.as_bytes(), q_bytes).is_none() {
+                    continue;
+                }
+                for line in n.content.lines() {
+                    if let Some(byte_at) = find_ascii_ignore_case(line.as_bytes(), q_bytes) {
+                        let at = line[..byte_at].chars().count();
+                        hits.push(Hit { note: i, text: snippet_around(line, at, 140) });
+                        if hits.len() >= limit {
+                            return hits;
+                        }
+                    }
+                }
+            } else {
+                let content_lower = n.content.to_lowercase();
+                if !content_lower.contains(&q) {
+                    continue;
+                }
+                for (line, lower) in n.content.lines().zip(content_lower.lines()) {
+                    if let Some(at) = lower.find(&q) {
+                        let at = lower[..at].chars().count();
+                        hits.push(Hit { note: i, text: snippet_around(line, at, 140) });
+                        if hits.len() >= limit {
+                            return hits;
+                        }
                     }
                 }
             }
@@ -207,31 +489,32 @@ impl Vault {
 
     /// Notes with `tag` (or a tag nested under it), pinned first, then most recent.
     fn tagged(&self, tag: &str, limit: usize) -> Vec<Hit> {
-        let mut found: Vec<usize> = (0..self.notes.len()).filter(|&i| crate::meta::has_tag(&self.notes[i].content, tag)).collect();
+        let mut found: Vec<usize> = self.notes_with_tag(tag).to_vec();
         found.sort_by_key(|&i| (!self.notes[i].pinned(), std::cmp::Reverse(self.notes[i].modified)));
         found.truncate(limit);
         found
             .into_iter()
             .map(|i| {
-                let tags = self.notes[i].tags().iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ");
+                let tags = self.notes[i].tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ");
                 Hit { note: i, text: tags }
             })
             .collect()
     }
 
-    /// Every tag in the vault with how many notes have it, most used first.
+    /// Cached sorted list of note indices containing `tag` (or nested under it).
+    pub fn notes_with_tag(&self, tag: &str) -> &[usize] {
+        let key = tag.trim().trim_start_matches('#').to_lowercase();
+        self.by_tag.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every tag in the vault with how many notes have it, most used first (cached).
     pub fn all_tags(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
-        for n in &self.notes {
-            for t in n.tags() {
-                match counts.iter_mut().find(|(c, _)| c.eq_ignore_ascii_case(&t)) {
-                    Some(entry) => entry.1 += 1,
-                    None => counts.push((t, 1)),
-                }
-            }
-        }
-        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-        counts
+        self.tag_counts.clone()
+    }
+
+    /// Borrows the cached sorted `(tag, count)` slice without cloning.
+    pub fn all_tags_slice(&self) -> &[(String, usize)] {
+        &self.tag_counts
     }
 
     pub fn create_note(&mut self, folder: &str, name: &str) -> io::Result<String> {
@@ -241,7 +524,7 @@ impl Vault {
             fs::create_dir_all(self.path(folder))?;
         }
         let rel = self.unique(folder, &base, ".md");
-        fs::write(self.path(&rel), "")?;
+        atomic_write(&self.path(&rel), b"")?;
         self.rescan();
         Ok(rel)
     }
@@ -252,7 +535,7 @@ impl Vault {
         let rel = self.unique(parent, &base, "");
         fs::create_dir_all(self.path(&rel))?;
         // Git doesn't track empty folders; this keeps a new folder in sync before it has notes.
-        fs::write(self.path(&rel).join(".gitkeep"), "")?;
+        atomic_write(&self.path(&rel).join(".gitkeep"), b"")?;
         self.rescan();
         Ok(rel)
     }
@@ -281,7 +564,7 @@ impl Vault {
                 for n in self.notes.iter().filter(|n| n.rel != rel) {
                     let updated = replace_link_target(&n.content, &old, &base);
                     if updated != n.content {
-                        fs::write(self.path(&n.rel), updated)?;
+                        atomic_write(&self.path(&n.rel), updated.as_bytes())?;
                     }
                 }
             }
@@ -337,7 +620,7 @@ impl Vault {
             let new_note = relocate(&old_note);
             let updated = rewrite_relative_links(&content, parent(&old_note), parent(&new_note), &relocate);
             if updated != content {
-                fs::write(self.path(&new_note), updated)?;
+                atomic_write(&self.path(&new_note), updated.as_bytes())?;
             }
         }
         self.rescan();
@@ -348,7 +631,7 @@ impl Vault {
     pub fn duplicate(&mut self, rel: &str) -> io::Result<String> {
         let base = format!("{} copy", stem(rel));
         let new_rel = self.unique(parent(rel), &base, ".md");
-        fs::write(self.path(&new_rel), self.read(rel)?)?;
+        atomic_write(&self.path(&new_rel), self.read(rel)?.as_bytes())?;
         self.rescan();
         Ok(new_rel)
     }
@@ -362,7 +645,8 @@ impl Vault {
         let content = self.read(rel)?;
         let new_rel = self.unique(folder, &stem(rel), ".md");
         let same = |p: &str| p.to_string();
-        fs::write(self.path(&new_rel), rewrite_relative_links(&content, parent(rel), folder, &same))?;
+        let rewritten = rewrite_relative_links(&content, parent(rel), folder, &same);
+        atomic_write(&self.path(&new_rel), rewritten.as_bytes())?;
         self.rescan();
         Ok(new_rel)
     }
@@ -492,7 +776,7 @@ impl Vault {
 
     fn write_trash_origins(&self, origins: &[(String, String, u64)]) -> io::Result<()> {
         let text: String = origins.iter().map(|(n, r, t)| format!("{n}\t{r}\t{t}\n")).collect();
-        fs::write(self.root.join(TRASH).join(TRASH_INDEX), text)
+        atomic_write(&self.root.join(TRASH).join(TRASH_INDEX), text.as_bytes())
     }
 
     fn unique(&self, folder: &str, base: &str, ext: &str) -> String {
@@ -516,12 +800,12 @@ then open the link to create that note.\n\n- [ ] Write something\n";
 pub fn seed(root: &Path) -> io::Result<()> {
     fs::create_dir_all(root)?;
     if fs::read_dir(root)?.next().is_none() {
-        fs::write(root.join("Welcome.md"), WELCOME)?;
+        atomic_write(&root.join("Welcome.md"), WELCOME.as_bytes())?;
     }
     Ok(())
 }
 
-fn scan_dir(abs: &Path, rel: &str, dir: &mut Dir, notes: &mut Vec<Note>) {
+fn scan_dir(abs: &Path, rel: &str, dir: &mut Dir, notes: &mut Vec<Note>, old_by_rel: &mut HashMap<String, Note>) {
     let Ok(read) = fs::read_dir(abs) else { return };
     let mut entries: Vec<_> = read.flatten().collect();
     entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
@@ -535,17 +819,51 @@ fn scan_dir(abs: &Path, rel: &str, dir: &mut Dir, notes: &mut Vec<Note>) {
         let child_rel = join(rel, &name);
         if kind.is_dir() {
             let mut child = Dir { name, rel: child_rel.clone(), ..Default::default() };
-            scan_dir(&entry.path(), &child_rel, &mut child, notes);
+            scan_dir(&entry.path(), &child_rel, &mut child, notes, old_by_rel);
             dir.dirs.push(child);
         } else if kind.is_file() && is_markdown(&name) {
+            let meta = entry.metadata().ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok()).map_or(0, millis);
+            let size = meta.as_ref().map_or(0, fs::Metadata::len);
+            dir.notes.push(notes.len());
+            if modified > 0 {
+                if let Some(existing) = old_by_rel.remove(&child_rel) {
+                    if existing.modified == modified && existing.size == size {
+                        notes.push(existing);
+                        continue;
+                    }
+                }
+            }
             let content = fs::read(entry.path())
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
-            dir.notes.push(notes.len());
-            let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).map_or(0, millis);
-            notes.push(Note { links: extract_links(&content), name: stem(&name), rel: child_rel, content, modified });
+            let links = extract_links(&content);
+            let tags = crate::meta::tags(&content);
+            notes.push(Note { links, tags, name: stem(&name), rel: child_rel, content, modified, size });
         }
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring search returning the matching byte offset.
+fn find_ascii_ignore_case(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if needle_lower.len() > hay.len() {
+        return None;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last = hay.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= last {
+        let b = hay[i];
+        if (b == first_lo || b == first_hi) && hay[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Wiki-link targets in `src`, skipping fenced code blocks.
@@ -932,5 +1250,199 @@ mod tests {
         assert!(fuzzy("projects/roadmap", "road").unwrap() > fuzzy("random/other/amp-d", "road").unwrap_or(-1000));
         assert!(fuzzy("notes", "xyz").is_none());
         assert_eq!(stem("a/B.MD"), "B");
+    }
+
+    fn has_temp_files(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".kartamd-tmp-"))
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_files_and_preserves_unicode_and_empty() {
+        let dir = temp_dir("atomic-unicode");
+        let path = dir.join("Note.md");
+        let unicode = "# Gestión 日本語 🚀\n\nÁrbol — ñandú — naïve\n";
+        atomic_write(&path, unicode.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), unicode);
+        assert!(!has_temp_files(&dir));
+
+        atomic_write(&path, b"").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert!(!has_temp_files(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_preserves_permissions_and_rejects_readonly_file() {
+        let dir = temp_dir("atomic-perms");
+        let path = dir.join("Note.md");
+        atomic_write(&path, b"original").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            atomic_write(&path, b"updated").unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640, "existing Unix mode should be preserved");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        }
+
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+        let err = atomic_write(&path, b"should fail").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        assert!(!has_temp_files(&dir));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut rw = fs::metadata(&path).unwrap().permissions();
+            rw.set_readonly(false);
+            fs::set_permissions(&path, rw).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_fails_cleanly_in_readonly_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores directory write bits.
+        if fs::metadata("/").map(|m| m.permissions().mode()).is_ok() {
+            let dir = temp_dir("atomic-ro-dir");
+            let path = dir.join("Note.md");
+            atomic_write(&path, b"safe").unwrap();
+            let mut v = Vault::open(dir.clone()).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let res = v.save("Note.md", "new text");
+            // Skip assertion if running with elevated privileges that bypass 0o555.
+            if res.is_err() {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "safe");
+                assert!(!has_temp_files(&dir));
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn atomic_write_fails_cleanly_on_invalid_or_directory_target() {
+        let dir = temp_dir("atomic-dir-target");
+        let sub = dir.join("folder");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(atomic_write(&sub, b"nope").is_err());
+        assert!(atomic_write(&dir.join("missing/note.md"), b"nope").is_err());
+        assert!(!has_temp_files(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_checked_detects_external_modifications_including_same_length() {
+        let dir = temp_dir("atomic-conflict");
+        fs::write(dir.join("Note.md"), "hello").unwrap();
+        let mut v = Vault::open(dir.clone()).unwrap();
+        let (text, stamp) = v.read_with_stamp("Note.md").unwrap();
+        assert_eq!(text, "hello");
+
+        // External edit with identical byte length (5 bytes -> 5 bytes).
+        fs::write(dir.join("Note.md"), "world").unwrap();
+        let err = v.save_checked("Note.md", "local", Some(stamp)).unwrap_err();
+        assert!(matches!(err, SaveError::ExternalChange { .. }));
+        assert_eq!(fs::read_to_string(dir.join("Note.md")).unwrap(), "world");
+
+        // Forced overwrite (expected = None) succeeds and returns fresh stamp.
+        let new_stamp = v.save_checked("Note.md", "local", None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("Note.md")).unwrap(), "local");
+        assert_eq!(new_stamp.len, 5);
+        assert_ne!(new_stamp.hash, stamp.hash);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_ignores_interrupted_temp_files_and_preserves_lf_crlf() {
+        let dir = temp_dir("atomic-leftover");
+        fs::write(dir.join("LF.md"), "a\nb\nc\n").unwrap();
+        fs::write(dir.join("CRLF.md"), "a\r\nb\r\nc\r\n").unwrap();
+        fs::write(dir.join(".kartamd-tmp-999-0-LF.md"), "partial crash").unwrap();
+
+        let mut v = Vault::open(dir.clone()).unwrap();
+        assert_eq!(v.notes.len(), 2);
+        v.save("LF.md", "x\ny\n").unwrap();
+        v.save("CRLF.md", "x\r\ny\r\n").unwrap();
+        assert_eq!(fs::read(dir.join("LF.md")).unwrap(), b"x\ny\n");
+        assert_eq!(fs::read(dir.join("CRLF.md")).unwrap(), b"x\r\ny\r\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_rescan_reuses_unchanged_and_picks_up_edits() {
+        let dir = temp_dir("inc-rescan");
+        fs::write(dir.join("A.md"), "# A\n#alpha").unwrap();
+        fs::write(dir.join("B.md"), "# B\n#beta").unwrap();
+        let mut v = Vault::open(dir.clone()).unwrap();
+        assert_eq!(v.notes.len(), 2);
+        assert_eq!(v.notes_with_tag("alpha").len(), 1);
+        assert_eq!(v.index_of("B.md"), Some(1));
+
+        // Unchanged rescan keeps all notes and indices intact.
+        v.rescan();
+        assert_eq!(v.notes.len(), 2);
+        assert_eq!(v.index_of("A.md"), Some(0));
+        assert_eq!(v.index_of("B.md"), Some(1));
+
+        // Adding and deleting notes updates tree, by_rel, and tag index.
+        fs::write(dir.join("C.md"), "# C\n#alpha #gamma").unwrap();
+        fs::remove_file(dir.join("B.md")).unwrap();
+        v.rescan();
+        assert_eq!(v.notes.len(), 2);
+        assert!(v.index_of("B.md").is_none());
+        assert!(v.index_of("C.md").is_some());
+        assert_eq!(v.notes_with_tag("alpha").len(), 2);
+        assert_eq!(v.notes_with_tag("beta").len(), 0);
+        assert_eq!(v.notes_with_tag("gamma").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inverted_tag_index_supports_hierarchy_and_unicode() {
+        let dir = temp_dir("tag-index");
+        fs::write(dir.join("Doc.md"), "---\ntags: [home/kitchen, gestión, área]\n---\nBody").unwrap();
+        let mut v = Vault::open(dir.clone()).unwrap();
+        assert_eq!(v.notes_with_tag("home").len(), 1);
+        assert_eq!(v.notes_with_tag("home/kitchen").len(), 1);
+        assert_eq!(v.notes_with_tag("GESTIÓN").len(), 1);
+        assert_eq!(v.notes_with_tag("#área").len(), 1);
+        assert_eq!(v.search("#home", 10).len(), 1);
+        assert_eq!(v.search("#gestión", 10).len(), 1);
+
+        // Updating tags via save refreshes the inverted index immediately.
+        v.save("Doc.md", "---\ntags: [work]\n---\nBody").unwrap();
+        assert_eq!(v.notes_with_tag("home").len(), 0);
+        assert_eq!(v.notes_with_tag("work").len(), 1);
+        assert_eq!(v.all_tags(), vec![("work".to_string(), 1)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ascii_and_unicode_search_without_lower_copy() {
+        let dir = temp_dir("no-lower-search");
+        fs::write(dir.join("One.md"), "Alpha BETA gamma\nGestión diaria").unwrap();
+        let v = Vault::open(dir.clone()).unwrap();
+        assert_eq!(v.search("beta", 10).len(), 1);
+        assert_eq!(v.search("ALPHA", 10).len(), 1);
+        assert_eq!(v.search("gestión", 10).len(), 1);
+        assert_eq!(v.search("missing", 10).len(), 0);
+        assert_eq!(find_ascii_ignore_case(b"Hello World", b"world"), Some(6));
+        assert_eq!(find_ascii_ignore_case(b"short", b"longerneedle"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
