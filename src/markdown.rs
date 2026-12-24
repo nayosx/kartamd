@@ -414,18 +414,22 @@ pub struct PreviewOptions<'a> {
     pub editing_since: Option<std::time::Instant>,
 }
 
+/// Payload for opening the Mermaid zoom modal: `(uri, svg_bytes, parsed_size)`.
+pub type MermaidZoom = (String, std::sync::Arc<[u8]>, Option<[f32; 2]>);
+
 /// Side effects and metadata produced by rendering the preview.
 #[derive(Default)]
 pub struct PreviewOutput {
     pub clicked: Option<String>,
     pub copied_code: bool,
     pub find_count: usize,
-    pub zoom_mermaid: Option<(String, std::sync::Arc<[u8]>)>,
+    pub zoom_mermaid: Option<MermaidZoom>,
     pub zoom_image: Option<(String, String)>,
+    pub loaded_images: Vec<String>,
 }
 
 /// Single-document cache for parsed Markdown preview blocks, syntax-highlighted code
-/// jobs, and resolved local image paths. Strictly bounded to the currently open note.
+/// jobs/galleys, and resolved local image paths. Strictly bounded to the currently open note.
 #[derive(Default)]
 pub struct PreviewCache {
     note_rel: String,
@@ -433,6 +437,8 @@ pub struct PreviewCache {
     blocks: Vec<PreviewBlock>,
     code_jobs_key: Option<(theme::ThemeName, bool, u32)>,
     code_jobs: Vec<Option<LayoutJob>>,
+    code_galleys_key: Option<(theme::ThemeName, bool, u32, bool, u32, u32)>,
+    code_galleys: Vec<Option<std::sync::Arc<egui::Galley>>>,
     vault_gen: Option<u64>,
     image_paths: std::collections::HashMap<String, Option<(std::path::PathBuf, String, String)>>,
 }
@@ -444,6 +450,8 @@ impl PreviewCache {
         self.blocks.clear();
         self.code_jobs_key = None;
         self.code_jobs.clear();
+        self.code_galleys_key = None;
+        self.code_galleys.clear();
         self.vault_gen = None;
         self.image_paths.clear();
     }
@@ -457,6 +465,8 @@ impl PreviewCache {
         self.blocks = parse_preview_blocks(src);
         self.code_jobs_key = None;
         self.code_jobs.clear();
+        self.code_galleys_key = None;
+        self.code_galleys.clear();
         self.image_paths.clear();
         self.vault_gen = None;
         true
@@ -478,10 +488,24 @@ pub fn preview_cached(
     cache.ensure_parsed(images.note_rel, src);
     let c = colors(ui.visuals());
     let dark = ui.visuals().dark_mode;
-    let code_key = (theme::current(), dark, size.to_bits());
+    let cur_theme = theme::current();
+    let code_key = (cur_theme, dark, size.to_bits());
     if cache.code_jobs_key != Some(code_key) {
         cache.code_jobs_key = Some(code_key);
         cache.code_jobs = vec![None; cache.blocks.len()];
+        cache.code_galleys_key = None;
+        cache.code_galleys.clear();
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let q_wrap_w = if preview_opts.word_wrap {
+        ((ui.available_width().max(1.0) / 4.0).round() * 4.0).to_bits()
+    } else {
+        f32::INFINITY.to_bits()
+    };
+    let galley_key = (cur_theme, dark, size.to_bits(), preview_opts.word_wrap, q_wrap_w, ppp.to_bits());
+    if cache.code_galleys_key != Some(galley_key) {
+        cache.code_galleys_key = Some(galley_key);
+        cache.code_galleys = vec![None; cache.blocks.len()];
     }
     if cache.vault_gen != Some(vault_gen) {
         cache.vault_gen = Some(vault_gen);
@@ -556,7 +580,20 @@ pub fn preview_cached(
                         }
                     }
                     let base_job = cache.code_jobs[bi].as_ref().unwrap();
-                    render_code_block(ui, lang, code, base_job, *block_idx, size, &c, &preview_opts, &mut find_count, &mut out);
+                    let galley_slot = &mut cache.code_galleys[bi];
+                    render_code_block(
+                        ui,
+                        lang,
+                        code,
+                        base_job,
+                        galley_slot,
+                        *block_idx,
+                        size,
+                        &c,
+                        &preview_opts,
+                        &mut find_count,
+                        &mut out,
+                    );
                 }
             }
             PreviewBlock::Table { rows, table_idx } => {
@@ -625,6 +662,7 @@ pub fn preview_cached(
                 });
                 match resolved {
                     Some((_, uri, title)) => {
+                        out.loaded_images.push(uri.clone());
                         ui.add_space(4.0);
                         let width = ui.available_width();
                         let resp = ui.add(
@@ -1084,7 +1122,11 @@ fn parse_preview_blocks(src: &str) -> Vec<PreviewBlock> {
 fn render_video(ui: &mut Ui, url: &str, title: Option<&str>, size: f32, c: &Palette, out: &mut PreviewOutput) {
     let Some(id) = crate::youtube::video_id(url) else { return };
     ui.add_space(4.0);
-    if crate::youtube::card(ui, url, id) {
+    let (clicked, thumb) = crate::youtube::card(ui, url, id);
+    if let Some(uri) = thumb {
+        out.loaded_images.push(uri);
+    }
+    if clicked {
         out.clicked = Some(url.to_string());
     }
     if let Some(title) = title {
@@ -1100,6 +1142,7 @@ fn render_code_block(
     lang: &str,
     trimmed: &str,
     base_job: &LayoutJob,
+    cached_galley: &mut Option<std::sync::Arc<egui::Galley>>,
     block_idx: usize,
     size: f32,
     c: &Palette,
@@ -1115,15 +1158,6 @@ fn render_code_block(
     let block_start = *find_count;
     let active_in_block =
         opts.find_jump && opts.find_active >= block_start && opts.find_active < block_start + matches.len();
-    let mut job = base_job.clone();
-    if !matches.is_empty() {
-        let local_active = if opts.find_active >= block_start {
-            opts.find_active - block_start
-        } else {
-            usize::MAX
-        };
-        highlight_matches(&mut job, &matches, local_active, ui.visuals());
-    }
     *find_count += matches.len();
 
     let resp = egui::Frame::new()
@@ -1157,14 +1191,39 @@ fn render_code_block(
                 });
             });
             ui.add_space(4.0);
-            if opts.word_wrap {
-                job.wrap.max_width = ui.available_width().max(1.0);
-                ui.add(egui::Label::new(job).wrap());
-            } else {
-                job.wrap.max_width = f32::INFINITY;
-                egui::ScrollArea::horizontal().id_salt(("code_block", block_idx)).show(ui, |ui| {
-                    ui.add(egui::Label::new(job).extend());
+            if opts.find_query.is_empty() {
+                let galley = cached_galley.get_or_insert_with(|| {
+                    let mut job = base_job.clone();
+                    job.wrap.max_width = if opts.word_wrap { ui.available_width().max(1.0) } else { f32::INFINITY };
+                    ui.fonts_mut(|f| f.layout_job(job))
                 });
+                let galley = std::sync::Arc::clone(galley);
+                if opts.word_wrap {
+                    ui.add(egui::Label::new(galley).wrap());
+                } else {
+                    egui::ScrollArea::horizontal().id_salt(("code_block", block_idx)).show(ui, |ui| {
+                        ui.add(egui::Label::new(galley).extend());
+                    });
+                }
+            } else {
+                let mut job = base_job.clone();
+                if !matches.is_empty() {
+                    let local_active = if opts.find_active >= block_start {
+                        opts.find_active - block_start
+                    } else {
+                        usize::MAX
+                    };
+                    highlight_matches(&mut job, &matches, local_active, ui.visuals());
+                }
+                if opts.word_wrap {
+                    job.wrap.max_width = ui.available_width().max(1.0);
+                    ui.add(egui::Label::new(job).wrap());
+                } else {
+                    job.wrap.max_width = f32::INFINITY;
+                    egui::ScrollArea::horizontal().id_salt(("code_block", block_idx)).show(ui, |ui| {
+                        ui.add(egui::Label::new(job).extend());
+                    });
+                }
             }
         });
     if active_in_block {
@@ -1204,7 +1263,7 @@ fn render_mermaid_block(
         ))
     };
     let ready = match &state {
-        Some(crate::mermaid::DiagramState::Ready { uri, bytes }) => Some((uri.clone(), bytes.clone())),
+        Some(crate::mermaid::DiagramState::Ready { uri, bytes, size }) => Some((uri.clone(), bytes.clone(), *size)),
         _ => None,
     };
 
@@ -1246,9 +1305,9 @@ fn render_mermaid_block(
                         show_code = !show_code;
                         ui.ctx().data_mut(|d| d.insert_temp(id, show_code));
                     }
-                    if let Some((uri, bytes)) = &ready {
+                    if let Some((uri, bytes, svg_size)) = &ready {
                         if mini_btn(ui, format!("{} Expand", icon::ARROW_SQUARE_OUT), "Open larger view").clicked() {
-                            out.zoom_mermaid = Some((uri.clone(), bytes.clone()));
+                            out.zoom_mermaid = Some((uri.clone(), bytes.clone(), *svg_size));
                         }
                     }
                 });
@@ -1276,21 +1335,68 @@ fn render_mermaid_block(
                         ui.label(RichText::new("Rendering diagram…").size(12.5).color(c.muted));
                     });
                 }
-                Some(crate::mermaid::DiagramState::Ready { uri, bytes }) => {
+                Some(crate::mermaid::DiagramState::Ready { uri, bytes, size: svg_size }) => {
                     let max_w = ui.available_width().max(1.0);
-                    let resp = ui.add(
-                        egui::Image::from_bytes(uri.clone(), bytes.clone())
-                            .fit_to_original_size(1.0)
-                            .max_width(max_w)
-                            .corner_radius(CornerRadius::same(6))
-                            .sense(Sense::click()),
-                    );
-                    if resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Click to expand")
-                        .clicked()
-                    {
-                        out.zoom_mermaid = Some((uri, bytes));
+                    if let Some([svg_w, svg_h]) = svg_size {
+                        let scale_fit = (max_w / svg_w).min(1.0);
+                        let display_size = egui::vec2((svg_w * scale_fit).max(1.0), (svg_h * scale_fit).max(1.0));
+                        let (rect, resp) = ui.allocate_exact_size(display_size, Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            let max_dim = svg_w.max(svg_h).max(1.0);
+                            let desired = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
+                            let raster_scale = desired.min(crate::mermaid::MAX_INLINE_RASTER_PX / max_dim).max(0.25);
+                            let hint = egui::load::SizeHint::Scale(raster_scale.into());
+                            crate::mermaid::ensure_bytes_registered(ui.ctx(), &uri, &bytes);
+                            match ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, hint) {
+                                Ok(egui::load::TexturePoll::Ready { texture }) => {
+                                    egui::Image::from_texture(texture)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .paint_at(ui, rect);
+                                }
+                                Ok(egui::load::TexturePoll::Pending { .. }) => {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Rendering diagram…",
+                                        FontId::proportional(12.5),
+                                        c.muted,
+                                    );
+                                    ui.ctx().request_repaint();
+                                }
+                                Err(err) => {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        format!("{}  {err}", icon::WARNING_CIRCLE),
+                                        FontId::proportional(12.0),
+                                        c.danger,
+                                    );
+                                }
+                            }
+                        }
+                        if resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Click to expand")
+                            .clicked()
+                        {
+                            out.zoom_mermaid = Some((uri, bytes, Some([svg_w, svg_h])));
+                        }
+                    } else {
+                        crate::mermaid::ensure_bytes_registered(ui.ctx(), &uri, &bytes);
+                        let resp = ui.add(
+                            egui::Image::new(uri.clone())
+                                .fit_to_original_size(1.0)
+                                .max_width(max_w)
+                                .corner_radius(CornerRadius::same(6))
+                                .sense(Sense::click()),
+                        );
+                        if resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Click to expand")
+                            .clicked()
+                        {
+                            out.zoom_mermaid = Some((uri, bytes, None));
+                        }
                     }
                 }
                 Some(crate::mermaid::DiagramState::Failed(err)) => {

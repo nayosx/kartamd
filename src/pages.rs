@@ -265,12 +265,15 @@ impl App {
                                     "Center notes in a 760 px column. Turn off to use the full window width.",
                                 );
                                 ui.add_space(10.0);
-                                widgets::switch(
+                                if widgets::switch(
                                     ui,
                                     &mut self.s.render_mermaid,
                                     "Render Mermaid diagrams",
                                     "Draw ```mermaid code blocks as diagrams in Read and Split view.",
-                                );
+                                ) && !self.s.render_mermaid
+                                {
+                                    crate::mermaid::clear_all(ui.ctx());
+                                }
                                 ui.add_space(10.0);
                                 widgets::switch(
                                     ui,

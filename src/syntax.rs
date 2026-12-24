@@ -62,7 +62,15 @@ pub fn highlight_code(code: &str, lang: &str, font: FontId, p: &Palette) -> Layo
 
     let push = |job: &mut LayoutJob, start: usize, end: usize, fmt: &TextFormat| {
         if start < end {
-            job.append(&code[start..end], 0.0, fmt.clone());
+            let slice = &code[start..end];
+            if let Some(last) = job.sections.last_mut() {
+                if last.format == *fmt && last.byte_range.end.0 == job.text.len() {
+                    job.text.push_str(slice);
+                    last.byte_range.end.0 = job.text.len();
+                    return;
+                }
+            }
+            job.append(slice, 0.0, fmt.clone());
         }
     };
 
@@ -433,5 +441,16 @@ mod tests {
         let job = highlight_code(unknown, "plaintext", font, &p);
         assert_eq!(job.text, unknown);
         assert_eq!(job.sections.len(), 1);
+    }
+
+    #[test]
+    fn coalesces_adjacent_sections_with_same_format() {
+        let p = ThemeName::Gruvbox.palette(true);
+        let font = FontId::monospace(13.0);
+        let code = "a + b - c * d / e = f;\n// line with   spaces   and :: punctuation\n";
+        let job = highlight_code(code, "rust", font, &p);
+        assert_eq!(job.text, code);
+        // Plain spans separated by operators/whitespace should merge into single sections.
+        assert!(job.sections.len() <= 3, "expected coalesced sections, got {}", job.sections.len());
     }
 }

@@ -126,15 +126,18 @@ pub fn paint(ui: &Ui, rect: Rect, thumbnail: Option<&str>, hovered: bool) {
     ));
 }
 
-/// A clickable card for the Read view, sized to the available width. Returns true when clicked.
-pub fn card(ui: &mut Ui, url: &str, id: &str) -> bool {
+/// A clickable card for the Read view, sized to the available width.
+/// Returns `(clicked, loaded_thumbnail_uri)`.
+pub fn card(ui: &mut Ui, url: &str, id: &str) -> (bool, Option<String>) {
     let size = card_size(ui.available_width());
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let mut thumb = None;
     if ui.is_rect_visible(rect) {
-        let thumb = thumbnail(ui.ctx(), id);
+        thumb = thumbnail(ui.ctx(), id);
         paint(ui, rect, thumb.as_deref(), resp.hovered());
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url).clicked()
+    let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url).clicked();
+    (clicked, thumb)
 }
 
 #[cfg(test)]

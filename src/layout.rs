@@ -1116,17 +1116,13 @@ impl App {
 
         let (uri, is_svg) = match &z.source {
             crate::app::ZoomSource::Bytes { uri, bytes } => {
-                crate::mermaid::pin_zoom_uri(ctx, Some(uri));
                 if !z.bytes_registered {
                     ctx.include_bytes(uri.clone(), bytes.clone());
                     z.bytes_registered = true;
                 }
                 (uri.clone(), true)
             }
-            crate::app::ZoomSource::Uri(uri) => {
-                crate::mermaid::pin_zoom_uri(ctx, None);
-                (uri.clone(), false)
-            }
+            crate::app::ZoomSource::Uri(uri) => (uri.clone(), false),
         };
         if z.natural_size.is_none() {
             if let Ok(egui::load::TexturePoll::Ready { texture }) =
@@ -1137,7 +1133,7 @@ impl App {
                 if is_svg {
                     let max_dim = nat.x.max(nat.y).max(1.0);
                     let target = (2.5 * ctx.pixels_per_point()).max(1.0);
-                    let rs = target.min(3072.0 / max_dim).max(1.0);
+                    let rs = target.min(crate::mermaid::MAX_ZOOM_RASTER_PX / max_dim).max(0.5);
                     z.raster_scale = Some(rs);
                 }
             }
@@ -1337,10 +1333,7 @@ impl App {
                 );
             });
         if close || modal.should_close() {
-            if is_svg {
-                crate::mermaid::pin_zoom_uri(ctx, None);
-            }
-            self.image_zoom = None;
+            self.close_image_zoom();
         }
     }
 

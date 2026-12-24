@@ -15,7 +15,7 @@ use crate::theme;
 use crate::vault::{self, TrashItem, Vault};
 use crate::{attach, editor, time};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -177,7 +177,7 @@ pub(crate) enum Action {
     ToggleWordWrap,
     CollapseAllFolders,
     ExpandAllFolders,
-    ZoomMermaid(String, std::sync::Arc<[u8]>),
+    ZoomMermaid(String, std::sync::Arc<[u8]>, Option<[f32; 2]>),
     ZoomImage(String, String),
     CloseTab(String),
     CloseOtherTabs(String),
@@ -310,6 +310,7 @@ pub struct App {
     pub(crate) split_sync_target: Option<(bool, f32)>,
     pub(crate) editor_layout: Option<editor::EditorLayoutCache>,
     pub(crate) preview_cache: crate::markdown::PreviewCache,
+    pub(crate) loaded_image_uris: HashSet<String>,
     pub(crate) image_zoom: Option<ImageZoom>,
     pub(crate) dev: Option<crate::dev::Dev>,
     pub(crate) updater: crate::update::Updater,
@@ -367,6 +368,7 @@ impl App {
             split_sync_target: None,
             editor_layout: None,
             preview_cache: crate::markdown::PreviewCache::default(),
+            loaded_image_uris: HashSet::new(),
             image_zoom: None,
             dev: crate::dev::Dev::from_env(),
             updater: crate::update::Updater::new(),
@@ -409,6 +411,38 @@ impl App {
     }
 
     // ---------------------------------------------------------------------
+    // Media & state reclamation
+    // ---------------------------------------------------------------------
+
+    pub(crate) fn close_image_zoom(&mut self) {
+        if let Some(z) = self.image_zoom.take() {
+            if let ZoomSource::Bytes { uri, .. } = z.source {
+                self.ctx.forget_image(&uri);
+            }
+        }
+    }
+
+    pub(crate) fn release_note_media(&mut self, clear_caches: bool) {
+        let keep_uri = self.image_zoom.as_ref().and_then(|z| match &z.source {
+            ZoomSource::Uri(uri) => Some(uri.clone()),
+            ZoomSource::Bytes { .. } => None,
+        });
+        let uris: Vec<String> = self.loaded_image_uris.drain().collect();
+        for uri in uris {
+            if keep_uri.as_deref() == Some(uri.as_str()) {
+                self.loaded_image_uris.insert(uri);
+            } else {
+                self.ctx.forget_image(&uri);
+            }
+        }
+        crate::mermaid::forget_textures(&self.ctx);
+        if clear_caches {
+            self.editor_layout = None;
+            self.preview_cache.clear();
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Vault and notes
     // ---------------------------------------------------------------------
 
@@ -418,6 +452,15 @@ impl App {
         }
         match Vault::open(path.clone()) {
             Ok(v) => {
+                self.close_image_zoom();
+                if let Some(n) = &self.note {
+                    editor::forget_editor_state(&self.ctx, &n.rel);
+                }
+                for rel in &self.tabs {
+                    editor::forget_editor_state(&self.ctx, rel);
+                }
+                self.release_note_media(true);
+                crate::mermaid::clear_all(&self.ctx);
                 self.vault = Some(v);
                 self.note = None;
                 self.page = Page::Notes;
@@ -495,9 +538,14 @@ impl App {
         if self.note.as_ref().is_some_and(|n| n.rel != rel) && !self.save_now() {
             return;
         }
+        let prev_rel = self.note.as_ref().map(|n| n.rel.clone());
         let Some(v) = &self.vault else { return };
         match v.read_with_stamp(rel) {
             Ok((raw, stamp)) => {
+                if prev_rel.as_deref() != Some(rel) {
+                    self.close_image_zoom();
+                    self.release_note_media(true);
+                }
                 let (text, crlf) = normalize(raw);
                 let empty = text.trim().is_empty();
                 self.note = Some(OpenNote {
@@ -538,6 +586,7 @@ impl App {
                 let use_preview = preview && self.s.preview_tabs;
                 if let Some(replaced) = open_tab(&mut self.tabs, &mut self.preview_tab, rel, use_preview) {
                     self.tab_mru.retain(|t| t != &replaced);
+                    editor::forget_editor_state(&self.ctx, &replaced);
                 }
                 touch_mru(&mut self.tab_mru, rel);
                 crate::mermaid::active_note_changed(rel);
@@ -630,6 +679,7 @@ impl App {
         if let Some(n) = &mut self.note {
             fix(&mut n.rel);
         }
+        editor::forget_editor_state(&self.ctx, rel);
         self.history.iter_mut().for_each(fix);
         relocate_tabs(&mut self.tabs, rel, new_rel);
         relocate_tabs(&mut self.tab_mru, rel, new_rel);
@@ -964,6 +1014,10 @@ impl App {
             Action::Page(page) => {
                 self.save_now();
                 self.page = page;
+                if page != Page::Notes {
+                    self.close_image_zoom();
+                    self.release_note_media(true);
+                }
                 if page == Page::Trash {
                     self.refresh_trash();
                 }
@@ -975,12 +1029,20 @@ impl App {
                 self.save_now();
                 self.page = Page::Settings;
                 self.settings_tab = SettingsTab::UiMenus;
+                self.close_image_zoom();
+                self.release_note_media(true);
                 if self.narrow {
                     self.s.show_sidebar = false;
                 }
             }
             Action::SetView(view) => {
                 self.s.view = view;
+                if view == View::Edit {
+                    crate::mermaid::forget_textures(&self.ctx);
+                    self.preview_cache.clear();
+                } else if view == View::Preview {
+                    self.editor_layout = None;
+                }
                 self.focus_editor = view != View::Preview;
             }
             Action::ToggleView => {
@@ -1087,16 +1149,23 @@ impl App {
                     collect_dirs(&v.tree, &mut self.s.expanded);
                 }
             }
-            Action::ZoomMermaid(uri, bytes) => {
+            Action::ZoomMermaid(uri, bytes, size) => {
+                let zoom_uri = crate::mermaid::zoom_uri_for(&uri);
+                let natural_size = size.map(|[w, h]| egui::vec2(w, h));
+                let raster_scale = natural_size.map(|nat| {
+                    let max_dim = nat.x.max(nat.y).max(1.0);
+                    let target = (2.5 * self.ctx.pixels_per_point()).max(1.0);
+                    target.min(crate::mermaid::MAX_ZOOM_RASTER_PX / max_dim).max(0.5)
+                });
                 self.image_zoom = Some(ImageZoom {
                     title: "Mermaid diagram".into(),
-                    source: ZoomSource::Bytes { uri, bytes },
+                    source: ZoomSource::Bytes { uri: zoom_uri, bytes },
                     scale: 1.0,
                     pan: egui::Vec2::ZERO,
-                    natural_size: None,
+                    natural_size,
                     fit_next: true,
                     bytes_registered: false,
-                    raster_scale: None,
+                    raster_scale,
                 });
             }
             Action::ZoomImage(title, uri) => {
@@ -1122,6 +1191,7 @@ impl App {
                     push_closed_tab(&mut self.closed_tabs, &rel);
                     self.tab_mru.retain(|t| t != &rel);
                 }
+                editor::forget_editor_state(&self.ctx, &rel);
                 if self.preview_tab.as_deref() == Some(rel.as_str()) {
                     self.preview_tab = None;
                 }
@@ -1131,6 +1201,8 @@ impl App {
                         None => {
                             self.note = None;
                             self.s.last_note = None;
+                            self.close_image_zoom();
+                            self.release_note_media(true);
                         }
                     }
                 }
@@ -1142,6 +1214,7 @@ impl App {
                 }
                 for t in self.tabs.iter().filter(|t| *t != &rel).cloned().collect::<Vec<_>>() {
                     push_closed_tab(&mut self.closed_tabs, &t);
+                    editor::forget_editor_state(&self.ctx, &t);
                 }
                 self.tabs.retain(|t| t == &rel);
                 self.tab_mru.retain(|t| t == &rel);
@@ -1159,11 +1232,17 @@ impl App {
                 }
                 for t in std::mem::take(&mut self.tabs) {
                     push_closed_tab(&mut self.closed_tabs, &t);
+                    editor::forget_editor_state(&self.ctx, &t);
+                }
+                if let Some(n) = &self.note {
+                    editor::forget_editor_state(&self.ctx, &n.rel);
                 }
                 self.tab_mru.clear();
                 self.preview_tab = None;
                 self.note = None;
                 self.s.last_note = None;
+                self.close_image_zoom();
+                self.release_note_media(true);
                 self.sync_saved_tabs();
             }
             Action::NextTab => {
@@ -1452,8 +1531,21 @@ impl App {
                 let was_open = self.note.as_ref().is_some_and(|n| n.rel == rel || n.rel.starts_with(&prefix));
                 if was_open {
                     self.save_now();
+                    if let Some(n) = &self.note {
+                        editor::forget_editor_state(&self.ctx, &n.rel);
+                    }
                     self.note = None;
                 }
+                let deleted_tabs: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| *t == &rel || t.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for t in &deleted_tabs {
+                    editor::forget_editor_state(&self.ctx, t);
+                }
+                editor::forget_editor_state(&self.ctx, &rel);
                 self.tabs.retain(|t| t != &rel && !t.starts_with(&prefix));
                 self.tab_mru.retain(|t| t != &rel && !t.starts_with(&prefix));
                 self.closed_tabs.retain(|t| t != &rel && !t.starts_with(&prefix));
@@ -1471,6 +1563,8 @@ impl App {
                                 self.open(&next, false);
                             } else {
                                 self.s.last_note = None;
+                                self.close_image_zoom();
+                                self.release_note_media(true);
                             }
                         }
                         self.sync_saved_tabs();

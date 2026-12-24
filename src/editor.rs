@@ -77,6 +77,14 @@ fn editor_id(rel: &str) -> Id {
     Id::new(("editor", rel))
 }
 
+pub(crate) fn forget_editor_state(ctx: &egui::Context, rel: &str) {
+    let id = editor_id(rel);
+    ctx.data_mut(|d| {
+        d.remove::<TextEditState>(id);
+        d.remove_temp::<TextEditState>(id);
+    });
+}
+
 fn sorted(range: &CCursorRange) -> (usize, usize) {
     let (a, b) = (range.primary.index.0, range.secondary.index.0);
     (a.min(b), a.max(b))
@@ -313,6 +321,11 @@ impl App {
             None => (String::new(), 0, false, &[]),
         };
         let pictures = root.map(|root| pictures(ui.ctx(), &root, &n.rel, &n.text)).unwrap_or_default();
+        for pic in pictures.values() {
+            if let Some(uri) = &pic.uri {
+                self.loaded_image_uris.insert(uri.clone());
+            }
+        }
         let note_rel = n.rel.clone();
         let cur_theme = theme::current();
         let cur_ppp = ui.ctx().pixels_per_point();
@@ -575,8 +588,9 @@ impl App {
         if preview_out.copied_code {
             self.info("Copied code");
         }
-        if let Some((uri, bytes)) = preview_out.zoom_mermaid {
-            self.actions.push(Action::ZoomMermaid(uri, bytes));
+        self.loaded_image_uris.extend(preview_out.loaded_images);
+        if let Some((uri, bytes, size)) = preview_out.zoom_mermaid {
+            self.actions.push(Action::ZoomMermaid(uri, bytes, size));
         }
         if let Some((title, uri)) = preview_out.zoom_image {
             self.actions.push(Action::ZoomImage(title, uri));
@@ -829,5 +843,19 @@ mod tests {
         let (applied, cur) = apply_completion("See [[dis", &t, 9, "Discovery");
         assert_eq!(applied, "See [[Discovery]]");
         assert_eq!(cur, applied.chars().count());
+    }
+
+    #[test]
+    fn forget_editor_state_clears_stored_state() {
+        let ctx = egui::Context::default();
+        let rel = "notes/example.md";
+        let id = editor_id(rel);
+        let mut state = TextEditState::default();
+        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(3))));
+        state.store(&ctx, id);
+        assert!(TextEditState::load(&ctx, id).is_some());
+
+        forget_editor_state(&ctx, rel);
+        assert!(TextEditState::load(&ctx, id).is_none());
     }
 }

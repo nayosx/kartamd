@@ -15,16 +15,18 @@ use std::time::{Duration, Instant};
 
 const WORKER_COUNT: usize = 2;
 const MAX_QUEUE: usize = 16;
-const MAX_CACHE_ENTRIES: usize = 64;
-const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 32;
+const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_INLINE_RASTER_PX: f32 = 1600.0;
+pub const MAX_ZOOM_RASTER_PX: f32 = 2048.0;
 pub const EDIT_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub enum DiagramState {
     Loading,
-    Ready { uri: String, bytes: Arc<[u8]> },
+    Ready { uri: String, bytes: Arc<[u8]>, size: Option<[f32; 2]> },
     Failed(String),
 }
 
@@ -100,7 +102,6 @@ struct LruCache {
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
-    pinned_uri: Option<String>,
     evicted_uris: Vec<String>,
 }
 
@@ -112,7 +113,6 @@ impl LruCache {
             total_bytes: 0,
             max_entries,
             max_bytes,
-            pinned_uri: None,
             evicted_uris: Vec::new(),
         }
     }
@@ -169,17 +169,7 @@ impl LruCache {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(_, e)| {
-                    if matches!(e.state, DiagramState::Loading) {
-                        return false;
-                    }
-                    if let (Some(pinned), DiagramState::Ready { uri, .. }) = (&self.pinned_uri, &e.state) {
-                        if uri == pinned {
-                            return false;
-                        }
-                    }
-                    true
-                })
+                .filter(|(_, e)| !matches!(e.state, DiagramState::Loading))
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone());
             let Some(victim_key) = victim else {
@@ -198,8 +188,20 @@ impl LruCache {
         std::mem::take(&mut self.evicted_uris)
     }
 
+    #[cfg(test)]
     fn contains_uri(&self, target: &str) -> bool {
         self.entries.values().any(|e| matches!(&e.state, DiagramState::Ready { uri, .. } if uri == target))
+    }
+
+    fn clear(&mut self) -> Vec<String> {
+        let mut uris = self.drain_evicted();
+        for (_, entry) in self.entries.drain() {
+            if let DiagramState::Ready { uri, .. } = entry.state {
+                uris.push(uri);
+            }
+        }
+        self.total_bytes = 0;
+        uris
     }
 }
 
@@ -217,6 +219,8 @@ struct QueueState {
     in_flight: HashSet<CacheKey>,
     slot_gen: HashMap<BlockSlot, u64>,
     last_ready: HashMap<BlockSlot, DiagramState>,
+    uploaded_uris: HashSet<String>,
+    stale_texture_uris: Vec<String>,
     next_gen: u64,
     next_uri_id: u64,
     cache: LruCache,
@@ -229,9 +233,52 @@ impl QueueState {
             in_flight: HashSet::new(),
             slot_gen: HashMap::new(),
             last_ready: HashMap::new(),
+            uploaded_uris: HashSet::new(),
+            stale_texture_uris: Vec::new(),
             next_gen: 1,
             next_uri_id: 1,
             cache: LruCache::new(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES),
+        }
+    }
+
+    fn drain_uris_to_forget(&mut self) -> Vec<String> {
+        let mut to_forget = self.cache.drain_evicted();
+        to_forget.append(&mut self.stale_texture_uris);
+        for uri in &to_forget {
+            self.uploaded_uris.remove(uri);
+        }
+        to_forget
+    }
+
+    fn drain_all_textures(&mut self) -> Vec<String> {
+        let mut to_forget = self.drain_uris_to_forget();
+        to_forget.extend(self.uploaded_uris.drain());
+        to_forget
+    }
+
+    fn clear_all(&mut self) -> Vec<String> {
+        self.queue.clear();
+        self.last_ready.clear();
+        self.slot_gen.clear();
+        let mut to_forget = self.cache.clear();
+        to_forget.append(&mut self.stale_texture_uris);
+        to_forget.extend(self.uploaded_uris.drain());
+        to_forget
+    }
+
+    fn record_slot_result(&mut self, slot: BlockSlot, result: &DiagramState) {
+        let prev = match result {
+            DiagramState::Ready { .. } => self.last_ready.insert(slot, result.clone()),
+            _ => self.last_ready.remove(&slot),
+        };
+        if let Some(DiagramState::Ready { uri: old_uri, .. }) = prev {
+            let new_uri = match result {
+                DiagramState::Ready { uri, .. } => Some(uri.as_str()),
+                _ => None,
+            };
+            if new_uri != Some(old_uri.as_str()) {
+                self.stale_texture_uris.push(old_uri);
+            }
         }
     }
 
@@ -293,9 +340,13 @@ impl QueueState {
         true
     }
 
+    fn is_stale_slot(&self, slot: &BlockSlot, generation: u64) -> bool {
+        self.slot_gen.get(slot).is_some_and(|&latest| generation < latest)
+    }
+
     fn is_stale(&self, job: &Job) -> bool {
         match &job.slot {
-            Some(sl) => self.slot_gen.get(sl).is_some_and(|&latest| job.generation < latest),
+            Some(sl) => self.is_stale_slot(sl, job.generation),
             None => false,
         }
     }
@@ -358,17 +409,14 @@ fn worker_loop(engine: Arc<Engine>) {
             let result = match rendered {
                 Ok(svg) => {
                     let uri = st.alloc_uri();
-                    DiagramState::Ready { uri, bytes: Arc::from(svg.into_bytes()) }
+                    let size = parse_svg_dimensions(&svg);
+                    DiagramState::Ready { uri, bytes: Arc::from(svg.into_bytes()), size }
                 }
                 Err(err) => DiagramState::Failed(err),
             };
-            if let Some(sl) = &job.slot {
-                if !st.is_stale(&job) {
-                    if matches!(result, DiagramState::Ready { .. }) {
-                        st.last_ready.insert(sl.clone(), result.clone());
-                    } else {
-                        st.last_ready.remove(sl);
-                    }
+            if let Some(sl) = job.slot {
+                if !st.is_stale_slot(&sl, job.generation) {
+                    st.record_slot_result(sl, &result);
                 }
             }
             st.cache.complete(job.key, result);
@@ -429,6 +477,116 @@ fn theme_for(p: &Palette, dark: bool) -> Theme {
     t
 }
 
+/// Extracts the intrinsic `[width, height]` of an SVG document from its opening `<svg>` tag.
+/// Prefers `viewBox="minX minY width height"`, falling back to numeric `width`/`height` attributes.
+pub fn parse_svg_dimensions(svg: &str) -> Option<[f32; 2]> {
+    let start = svg.find("<svg")?;
+    let after = &svg[start + 4..];
+    if !after.bytes().next().is_some_and(|b| b.is_ascii_whitespace() || b == b'>') {
+        return None;
+    }
+    let end = after.find('>')?;
+    let tag = &after[..end];
+
+    if let Some(vb) = extract_svg_attr(tag, "viewBox") {
+        let mut nums = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f32>().ok());
+        let _min_x = nums.next()?;
+        let _min_y = nums.next()?;
+        let w = nums.next()?;
+        let h = nums.next()?;
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            return Some([w, h]);
+        }
+    }
+
+    let parse_len = |raw: &str| -> Option<f32> {
+        let trimmed = raw.trim();
+        if trimmed.ends_with('%') {
+            return None;
+        }
+        let num = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+        let val = num.parse::<f32>().ok()?;
+        (val.is_finite() && val > 0.0).then_some(val)
+    };
+    let w = extract_svg_attr(tag, "width").and_then(parse_len)?;
+    let h = extract_svg_attr(tag, "height").and_then(parse_len)?;
+    Some([w, h])
+}
+
+fn extract_svg_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(pos) = tag[from..].find(name) {
+        let idx = from + pos;
+        let before_ok = idx == 0 || tag.as_bytes()[idx - 1].is_ascii_whitespace();
+        let after_idx = idx + name.len();
+        from = after_idx;
+        if !before_ok {
+            continue;
+        }
+        let rest = tag[after_idx..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let rest = rest.trim_start();
+        let mut chars = rest.chars();
+        let quote = chars.next()?;
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        let val_start = rest.len() - chars.as_str().len();
+        let val_end = rest[val_start..].find(quote)?;
+        return Some(&rest[val_start..val_start + val_end]);
+    }
+    None
+}
+
+/// Maps an inline Mermaid URI (`bytes://mermaid-12.svg`) to a dedicated zoom modal URI
+/// (`bytes://mermaid-zoom-12.svg`) so closing the zoom modal frees its texture independently.
+pub fn zoom_uri_for(uri: &str) -> String {
+    if let Some(rest) = uri.strip_prefix("bytes://mermaid-") {
+        format!("bytes://mermaid-zoom-{rest}")
+    } else {
+        "bytes://mermaid-zoom.svg".to_string()
+    }
+}
+
+/// Registers `bytes` with `egui` once per URI so inline rendering does not re-upload bytes every frame.
+pub fn ensure_bytes_registered(ctx: &egui::Context, uri: &str, bytes: &Arc<[u8]>) {
+    let engine = Engine::start();
+    let should_register = {
+        let mut st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.uploaded_uris.insert(uri.to_string())
+    };
+    if should_register {
+        ctx.include_bytes(uri.to_string(), bytes.clone());
+    }
+}
+
+/// Releases all uploaded Mermaid GPU/CPU textures while keeping the cheap SVG text cache warm.
+pub fn forget_textures(ctx: &egui::Context) {
+    let engine = Engine::start();
+    let to_forget = {
+        let mut st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.drain_all_textures()
+    };
+    for uri in to_forget {
+        ctx.forget_image(&uri);
+    }
+}
+
+/// Releases all Mermaid GPU/CPU textures and clears queued jobs and cached SVG entries.
+pub fn clear_all(ctx: &egui::Context) {
+    let engine = Engine::start();
+    let to_forget = {
+        let mut st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.clear_all()
+    };
+    for uri in to_forget {
+        ctx.forget_image(&uri);
+    }
+}
+
 /// Renders Mermaid source to an SVG string using the active theme palette.
 pub fn render_svg(source: &str, p: &Palette, dark: bool) -> Result<String, String> {
     let trimmed = source.trim();
@@ -480,11 +638,11 @@ pub fn render_cached(ctx: &egui::Context, req: RenderRequest<'_>) -> DiagramStat
 
     let (result, evicted, wakeup) = {
         let mut st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
-        let evicted = st.cache.drain_evicted();
+        let evicted = st.drain_uris_to_forget();
 
         if let Some(cached) = st.cache.get(&key) {
             if matches!(cached, DiagramState::Ready { .. }) {
-                st.last_ready.insert(slot, cached.clone());
+                st.record_slot_result(slot, &cached);
             }
             (cached, evicted, false)
         } else if let Some(edited_at) = req.editing_since {
@@ -513,25 +671,6 @@ pub fn render_cached(ctx: &egui::Context, req: RenderRequest<'_>) -> DiagramStat
         ctx.forget_image(&uri);
     }
     result
-}
-
-/// Pins the URI currently shown in the expanded zoom modal so LRU eviction won't drop it.
-/// When unpinning (`None`), releases the GPU image immediately if it was already evicted.
-pub fn pin_zoom_uri(ctx: &egui::Context, uri: Option<&str>) {
-    let engine = Engine::start();
-    let forget = {
-        let mut st = engine.state.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = st.cache.pinned_uri.take();
-        st.cache.pinned_uri = uri.map(str::to_string);
-        match (prev, uri) {
-            (Some(old), None) if !st.cache.contains_uri(&old) => Some(old),
-            (Some(old), Some(new)) if old != new && !st.cache.contains_uri(&old) => Some(old),
-            _ => None,
-        }
-    };
-    if let Some(old_uri) = forget {
-        ctx.forget_image(&old_uri);
-    }
 }
 
 /// Prunes unstarted queued jobs and stale debounce fallbacks for notes other than `note_rel`.
@@ -640,7 +779,7 @@ sequenceDiagram
     }
 
     #[test]
-    fn lru_evicts_least_recently_used_and_protects_loading_and_pinned() {
+    fn lru_evicts_least_recently_used_and_protects_loading() {
         let p = ThemeName::Gruvbox.palette(true);
         let mut cache = LruCache::new(3, 100);
         let k1 = CacheKey::new("d1", &p, true);
@@ -649,13 +788,13 @@ sequenceDiagram
         let k4 = CacheKey::new("d4", &p, true);
         let k_load = CacheKey::new("loading", &p, true);
 
-        cache.complete(k1.clone(), DiagramState::Ready { uri: "u1".into(), bytes: Arc::from(vec![0u8; 30]) });
-        cache.complete(k2.clone(), DiagramState::Ready { uri: "u2".into(), bytes: Arc::from(vec![0u8; 30]) });
-        cache.complete(k3.clone(), DiagramState::Ready { uri: "u3".into(), bytes: Arc::from(vec![0u8; 30]) });
+        cache.complete(k1.clone(), DiagramState::Ready { uri: "u1".into(), bytes: Arc::from(vec![0u8; 30]), size: None });
+        cache.complete(k2.clone(), DiagramState::Ready { uri: "u2".into(), bytes: Arc::from(vec![0u8; 30]), size: None });
+        cache.complete(k3.clone(), DiagramState::Ready { uri: "u3".into(), bytes: Arc::from(vec![0u8; 30]), size: None });
 
         // Touch k1 so k2 becomes least recently used.
         assert!(cache.get(&k1).is_some());
-        cache.complete(k4.clone(), DiagramState::Ready { uri: "u4".into(), bytes: Arc::from(vec![0u8; 30]) });
+        cache.complete(k4.clone(), DiagramState::Ready { uri: "u4".into(), bytes: Arc::from(vec![0u8; 30]), size: None });
 
         let evicted = cache.drain_evicted();
         assert_eq!(evicted, vec!["u2"]);
@@ -663,13 +802,77 @@ sequenceDiagram
         assert!(cache.contains_uri("u3"));
         assert!(cache.contains_uri("u4"));
 
-        // Pin u3 and insert a large entry that forces eviction of u1 while protecting u3 and loading.
-        cache.pinned_uri = Some("u3".into());
+        // Inserting a loading entry forces eviction of the oldest ready entry (u3) while keeping loading.
         cache.insert_loading(k_load.clone());
         let evicted_after = cache.drain_evicted();
-        assert!(evicted_after.contains(&"u1".to_string()));
-        assert!(cache.contains_uri("u3"));
+        assert_eq!(evicted_after, vec!["u3"]);
+        assert!(cache.contains_uri("u1"));
+        assert!(cache.contains_uri("u4"));
         assert!(matches!(cache.get(&k_load), Some(DiagramState::Loading)));
+    }
+
+    #[test]
+    fn parses_svg_dimensions_from_rendered_diagrams() {
+        let p = ThemeName::Gruvbox.palette(true);
+        let flow = "flowchart TD\n    A[Inicio] --> B{Decisión}\n    B -->|Sí| C[Fin]";
+        let svg_flow = render_svg(flow, &p, true).expect("flowchart svg");
+        let [w, h] = parse_svg_dimensions(&svg_flow).expect("flowchart dimensions");
+        assert!(w > 0.0 && h > 0.0);
+
+        let seq = "sequenceDiagram\n    Alice->>Bob: Hola\n    Bob-->>Alice: Listo";
+        let svg_seq = render_svg(seq, &p, true).expect("sequence svg");
+        let [sw, sh] = parse_svg_dimensions(&svg_seq).expect("sequence dimensions");
+        assert!(sw > 0.0 && sh > 0.0);
+
+        assert_eq!(parse_svg_dimensions(r#"<svg viewBox="0 0 320 240"></svg>"#), Some([320.0, 240.0]));
+        assert_eq!(parse_svg_dimensions(r#"<svg viewBox='0, 0, 125.5, 64.25'></svg>"#), Some([125.5, 64.25]));
+        assert_eq!(parse_svg_dimensions(r#"<svg width="400px" height="250px"></svg>"#), Some([400.0, 250.0]));
+        assert_eq!(parse_svg_dimensions(r#"<svg width="100%" height="200px"></svg>"#), None);
+        assert_eq!(parse_svg_dimensions(r#"<svg stroke-width="2" height="100"></svg>"#), None);
+        assert_eq!(zoom_uri_for("bytes://mermaid-12.svg"), "bytes://mermaid-zoom-12.svg");
+        assert_eq!(zoom_uri_for("other"), "bytes://mermaid-zoom.svg");
+    }
+
+    #[test]
+    fn forget_textures_preserves_svg_cache_and_clear_all_empties_it() {
+        let p = ThemeName::Gruvbox.palette(true);
+        let mut qs = QueueState::new();
+        let key = CacheKey::new("A-->B", &p, true);
+        let uri = "bytes://mermaid-1.svg".to_string();
+        qs.cache.complete(
+            key.clone(),
+            DiagramState::Ready { uri: uri.clone(), bytes: Arc::from(b"<svg/>".to_vec()), size: Some([10.0, 10.0]) },
+        );
+        qs.uploaded_uris.insert(uri.clone());
+
+        let forgotten = qs.drain_all_textures();
+        assert_eq!(forgotten, vec![uri.clone()]);
+        assert!(qs.uploaded_uris.is_empty());
+        assert!(qs.cache.get(&key).is_some());
+
+        qs.uploaded_uris.insert(uri.clone());
+        let cleared = qs.clear_all();
+        assert!(cleared.contains(&uri));
+        assert!(qs.uploaded_uris.is_empty());
+        assert!(qs.cache.get(&key).is_none());
+        assert_eq!(qs.cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn slot_update_queues_superseded_uri_for_eviction() {
+        let mut qs = QueueState::new();
+        let slot = BlockSlot { note_rel: "a.md".into(), block_idx: 0 };
+        let s1 = DiagramState::Ready { uri: "bytes://mermaid-1.svg".into(), bytes: Arc::from(b"<svg/>".to_vec()), size: None };
+        let s2 = DiagramState::Ready { uri: "bytes://mermaid-2.svg".into(), bytes: Arc::from(b"<svg/>".to_vec()), size: None };
+
+        qs.record_slot_result(slot.clone(), &s1);
+        assert!(qs.stale_texture_uris.is_empty());
+
+        qs.uploaded_uris.insert("bytes://mermaid-1.svg".into());
+        qs.record_slot_result(slot, &s2);
+        let drained = qs.drain_uris_to_forget();
+        assert_eq!(drained, vec!["bytes://mermaid-1.svg"]);
+        assert!(!qs.uploaded_uris.contains("bytes://mermaid-1.svg"));
     }
 
     #[test]
